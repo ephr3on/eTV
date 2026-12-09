@@ -595,8 +595,8 @@ class CastService : Service() {
         }
     }
 
+    /** Every start request confirms the foreground (Android expects it after each request). */
     private fun promote() {
-        if (foreground) return
         try {
             ServiceCompat.startForeground(
                 this, NOTIFICATION_ID, notification(),
