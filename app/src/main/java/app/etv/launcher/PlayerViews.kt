@@ -103,11 +103,18 @@ class PillButton(context: Context, icon: Int?, private val outlined: Boolean = f
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val box = RectF()
 
+    /** The full name, shown when the ring is on it ("Quality · 1080p"). */
     var label = ""
         set(v) { if (field != v) { field = v; requestLayout(); invalidate() } }
 
+    /** What it says otherwise: a short value ("1080p"), or nothing (just the icon). Null: [label]. */
+    var short: String? = null
+        set(v) { if (field != v) { field = v; requestLayout(); invalidate() } }
+
+    private val shown: String get() = if (ring) label else short ?: label
+
     override var ring = false
-        set(v) { if (field != v) { field = v; invalidate() } }
+        set(v) { if (field != v) { field = v; requestLayout(); invalidate() } }
 
     var active = false
         set(v) { if (field != v) { field = v; invalidate() } }
@@ -125,7 +132,9 @@ class PillButton(context: Context, icon: Int?, private val outlined: Boolean = f
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val iconW = if (drawable != null) iconSize + dpf(8f) else 0f
         val dotW = if (keyColor != 0) dpf(7f + 9f) else 0f
-        val w = padH * 2 + iconW + text.measureText(label) + dotW
+        val t = shown
+        val w = if (t.isEmpty() && drawable != null) dpf(if (outlined) 40f else 44f)
+        else padH * 2 + iconW + text.measureText(t) + dotW
         setMeasuredDimension(w.toInt() + 1, dpf(if (outlined) 40f else 44f).toInt())
     }
 
@@ -143,19 +152,22 @@ class PillButton(context: Context, icon: Int?, private val outlined: Boolean = f
             c.drawRoundRect(box, r, r, line)
         }
         val color = if (active) activeColor else Color.WHITE
-        var x = padH
+        val t = shown
+        // Just the icon: in the middle of a round button.
+        var x = if (t.isEmpty()) (width - iconSize) / 2f else padH
         drawable?.let {
             val s = iconSize.toInt()
             val top = ((height - s) / 2f).toInt()
             drawShadowed(c, it, x.toInt(), top, x.toInt() + s, top + s, resources.displayMetrics.density, color)
             x += iconSize + dpf(8f)
         }
+        if (t.isEmpty()) return
         text.color = color
         val fm = text.fontMetrics
-        c.drawText(label, x, height / 2f - (fm.ascent + fm.descent) / 2, text)
+        c.drawText(t, x, height / 2f - (fm.ascent + fm.descent) / 2, text)
         if (keyColor != 0) {
             dot.color = keyColor
-            c.drawCircle(x + text.measureText(label) + dpf(9f + 3.5f), height / 2f, dpf(3.5f), dot)
+            c.drawCircle(x + text.measureText(t) + dpf(9f + 3.5f), height / 2f, dpf(3.5f), dot)
         }
     }
 }
@@ -398,5 +410,58 @@ class CountdownLine(context: Context) : View(context) {
         p.color = accent
         r.set(0f, 0f, width * fraction.coerceIn(0f, 1f), h)
         c.drawRoundRect(r, h / 2, h / 2, p)
+    }
+}
+
+/**
+ * The subtitles on the film. By default like Netflix's: white, no box, a soft shadow with a fine
+ * dark edge round the letters, so they read on any picture without hiding it. [look] changes it.
+ */
+class SubtitleText(context: Context) : android.widget.TextView(context) {
+    private var edge = 0
+    private var fill = Color.WHITE
+    private var box = 0
+
+    fun look(l: Cast.SubtitleLook) {
+        sp(l.sp)
+        fill = l.color
+        edge = l.edge
+        box = l.box
+        setTextColor(fill)
+        // The soft shadow under the letters (Shadow and edge, Shadow).
+        if (edge == 0 || edge == 1) setShadowLayer(dpf(if (edge == 0) 4f else 5f), 0f, dpf(1.5f), if (edge == 0) 0xCC000000.toInt() else 0xE6000000.toInt())
+        else setShadowLayer(0f, 0f, 0f, 0)
+        background = when (box) {
+            1 -> android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dpf(6f)
+                setColor(Look.withAlpha(Color.BLACK, 0x99))
+            }
+            2 -> android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dpf(4f)
+                setColor(Color.BLACK)
+            }
+            else -> null
+        }
+        setPadding(dpf(if (box == 0) 8f else 14f).toInt(), dpf(3f).toInt(), dpf(if (box == 0) 8f else 14f).toInt(), dpf(5f).toInt())
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        // The fine dark edge (Shadow and edge, Edge): the letters' outline drawn first, under them.
+        val l = layout
+        if ((edge == 0 || edge == 2) && l != null) {
+            val p = paint
+            canvas.save()
+            canvas.translate(totalPaddingLeft.toFloat(), totalPaddingTop.toFloat())
+            p.style = Paint.Style.STROKE
+            p.strokeJoin = Paint.Join.ROUND
+            p.strokeWidth = dpf(if (edge == 0) 2.2f else 3.5f)
+            p.color = Color.BLACK
+            l.draw(canvas)
+            p.style = Paint.Style.FILL
+            p.strokeWidth = 0f
+            canvas.restore()
+        }
+        super.onDraw(canvas)
     }
 }

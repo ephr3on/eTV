@@ -223,7 +223,7 @@ object StreamFixes {
             val h = upstream.responseHeaders
             val type = stripped ?: return h
             // It's video now, not a picture (the player chooses how to read it from this too).
-            return h.filterKeys { it == null || !it.equals("Content-Type", ignoreCase = true) } + ("Content-Type" to listOf(type))
+            return h.filterKeys { k -> (k as String?)?.equals("Content-Type", ignoreCase = true) != true } + ("Content-Type" to listOf(type))
         }
 
         override fun close() {

@@ -39,11 +39,14 @@ class CastShots {
     fun player() {
         val ctx = RuntimeEnvironment.getApplication()
         for (theme in listOf(0, 3)) {
-            for (kind in listOf("controls", "controls-up", "pickers", "seek", "skip", "error", "upnext", "loading", "sleep")) {
+            for (kind in listOf("controls", "controls-up", "pickers", "seek", "skip", "error", "upnext", "loading", "sleep", "film")) {
                 try {
                     val p = Prefs(ctx)
                     p.theme = theme
                     p.accent = if (theme == 0) 1 else 0
+                    // Theme 3's pictures show another subtitle look: yellow, in a shaded box.
+                    Cast.prefs(ctx).edit().putInt(Cast.SUBTITLE_COLOR, if (theme == 3) 1 else 0)
+                        .putInt(Cast.SUBTITLE_BOX, if (theme == 3) 1 else 0).commit()
                     p.setupShown = true
                     p.athanSetupShown = true
                     val c = Robolectric.buildActivity(CastActivity::class.java).create().start()

@@ -120,4 +120,40 @@ object Cast {
     fun subtitleSize(ctx: Context): Int = prefs(ctx).getInt(SUBTITLE_SIZE, 1).coerceIn(0, subtitleSizes.size - 1)
 
     fun subtitleSp(ctx: Context): Float = subtitleSp[subtitleSize(ctx)]
+
+    // How subtitles look on the TV (the player's Subtitles → Look). The first of each is the
+    // default: white, no box, a soft shadow with a fine dark edge, like Netflix's.
+
+    const val SUBTITLE_COLOR = "subtitle_color"
+    const val SUBTITLE_BOX = "subtitle_box"
+    const val SUBTITLE_EDGE = "subtitle_edge"
+
+    val subtitleColors = listOf("White" to 0xFFFFFFFF.toInt(), "Yellow" to 0xFFFFE14D.toInt(), "Sand" to 0xFFE8D3A8.toInt(), "Sky" to 0xFF9EDCFF.toInt())
+    val subtitleBoxes = listOf("None", "Shaded", "Black")
+    val subtitleEdges = listOf("Shadow and edge", "Shadow", "Edge", "None")
+
+    class SubtitleLook(val sp: Float, val color: Int, val box: Int, val edge: Int)
+
+    fun subtitleLook(ctx: Context): SubtitleLook {
+        val p = prefs(ctx)
+        return SubtitleLook(
+            subtitleSp(ctx),
+            subtitleColors[p.getInt(SUBTITLE_COLOR, 0).coerceIn(0, subtitleColors.size - 1)].second,
+            p.getInt(SUBTITLE_BOX, 0).coerceIn(0, subtitleBoxes.size - 1),
+            p.getInt(SUBTITLE_EDGE, 0).coerceIn(0, subtitleEdges.size - 1),
+        )
+    }
+
+    /** Steps one of the look's settings ([key]: size, colour, box or edge) one way or the other. */
+    fun stepSubtitleLook(ctx: Context, key: String, dir: Int) {
+        val count = when (key) {
+            SUBTITLE_SIZE -> subtitleSizes.size
+            SUBTITLE_COLOR -> subtitleColors.size
+            SUBTITLE_BOX -> subtitleBoxes.size
+            else -> subtitleEdges.size
+        }
+        val p = prefs(ctx)
+        val now = p.getInt(key, if (key == SUBTITLE_SIZE) 1 else 0)
+        p.edit().putInt(key, (now + dir).mod(count)).apply()
+    }
 }
