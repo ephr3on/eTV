@@ -192,7 +192,7 @@ files the website uses (WebVTT, SubRip, ASS) come along too.
 | 1 – 9 | 10 % – 90 % of the way through; **0** starts from the beginning |
 | Up / Down / Info | Shows the bar (time, quality, subtitles, what's next) |
 | Green | Quality: automatic, or one of the video's qualities (it carries over to the next films) |
-| Yellow, Subtitles | The next subtitles, and off. Then, for a few seconds, Left / Right move them earlier / later (0 resets) |
+| Yellow, Subtitles | The subtitles list: Off, the film's subtitles, their **timing** (Left / Right on that line), and subtitles **found online** (OK downloads one and shows it) |
 | Red | The queue: Up / Down, OK plays a film, Back closes |
 | Blue, Audio | The next sound track, when there are several |
 | Back | Hides the bar, then ends the film |
@@ -207,9 +207,17 @@ files the website uses (WebVTT, SubRip, ASS) come along too.
   subtitles are kept on the TV as soon as it's queued, so they don't expire.
 - **Quality.** For streams that come in several (most HLS and DASH): automatic, or one chosen with Green or
   from the phone, which then holds for the next films too (Customise → Cast sets the usual one).
-- **Subtitles.** eTV draws them itself: the website's, files sent from the phone, and ones found on
-  OpenSubtitles (from Castify). SubRip, WebVTT and ASS, in any text encoding (old Arabic, Cyrillic and other
-  files read right), and their timing can be moved while the film plays. Subtitles inside the stream work too.
+- **Subtitles.** eTV draws them itself: the website's, files sent from the phone, and ones it **finds online
+  by itself**. A few seconds after a film starts, the TV looks up its name (from the website's title, or the
+  page's address) and lists the subtitles OpenSubtitles has for it, in your two languages first (Customise →
+  Cast; Arabic and English to start with). No account or key is needed: it goes through Stremio's free
+  OpenSubtitles service. Nothing is put on by itself: Yellow shows what was found, OK downloads one. If the
+  website's title doesn't say which film it is, type its name in Castify on the phone. SubRip, WebVTT and
+  ASS, in any text encoding (old Arabic, Cyrillic and other files read right), and their timing can be moved
+  while the film plays. Subtitles inside the stream work too.
+- **Streams made for one player only.** Some websites add a token to every request their own player makes,
+  or put a picture in front of each piece of the film (".jpg" pieces). The TV does the same as their player,
+  so these play too.
 - **Every kind of stream:** HLS, DASH, Smooth Streaming, RTSP, live streams, and files: MP4, MKV, WebM, TS,
   FLV, and sound only (MP3, AAC, M4A, OGG, FLAC, WAV: the TV shows a calm screen).
 - **Smooth on slow servers.** It keeps up to a minute and a half ahead (80 MB at most), and the last 15
@@ -220,8 +228,10 @@ files the website uses (WebVTT, SubRip, ASS) come along too.
 - **During the athan** it pauses like everything else, and carries on afterwards.
 - **Copy-protected (DRM) videos** (Netflix, Disney+, ...) can't be sent this way; the TV says so.
 
-**Customise → Cast**: on / off, the usual quality, playing the queue, subtitle size, and the TV's address
-for setting up Castify by hand.
+**Customise → Cast**: on / off, the usual quality, playing the queue, subtitle size, the two subtitle
+languages to look for online, and the TV's address for setting up Castify by hand.
+
+What the phone does (subtitles sent, one chosen, quality changed) shows for a moment on the TV too.
 
 ### For senders: the little web API
 
@@ -242,7 +252,11 @@ curl -X POST http://<TV-IP>:7171/cast -H 'Content-Type: application/json' -d '{
 | `POST /queue` | The same, added at the end of the queue (it plays at once if nothing does) |
 | `GET /queue` | The queue: `items` (`id`, `title`, `site`, `state`, `current`) |
 | `POST /queue/play`, `/queue/remove`, `/queue/move`, `/queue/clear`, `/queue/next`, `/queue/previous` | `{"id": ...}` (and `"to"` for move: 0 is next) |
-| `POST /subtitles` | Subtitles for what's playing: `url`, `content` (text) or `base64` (the file), with `name`, `label`, `lang`, `type` |
+| `POST /subtitles` | Subtitles for what's playing: `url`, `content` (text) or `base64` (the file, up to 8 MB), with `name`, `label`, `lang`, `type` |
+| `GET /subtitles/online` | Subtitles found online for what's playing (it starts looking if it hasn't): `state` (`searching`, `done`, `notfound`, `needname`, `error`), `message`, `query`, `match`, `candidates`, `results` (`id`, `label`, `downloaded`, `showing`) |
+| `POST /subtitles/online/search` | Look again: `name` (and `year`, `season`, `episode`); no name: from the website's title |
+| `POST /subtitles/online/match` | `{"id": "tt..."}`: it's this one of the `candidates` |
+| `POST /subtitles/online/use` | `{"id": ...}`: downloads one of the `results` and shows it |
 | `GET /status` | What's playing: `state`, `title`, `position`, `duration`, `quality`, `qualities`, `subtitles`, `subtitle`, `subtitleDelay`, `queue`, `error`, ... |
 | `POST /control` | `{"action": ..., "value": ...}`: `play`, `pause`, `toggle`, `seek` / `seekBy` (seconds), `stop`, `next`, `previous`, `quality` (a height, 0 = automatic), `subtitles` (the next), `subtitle` (with `"id"`; `"off"`), `subtitleDelay` (seconds added; 0 resets), `audio` |
 | `POST /stop` | Ends it (the queue stays) |
@@ -403,6 +417,8 @@ cast/                        eTV Cast (Media3): the web API, the player, the med
   CastRequest.kt             what a phone sends
   CastQueue.kt               the queue: playing now, up next, a film sent again
   Subtitles.kt               eTV's own subtitles: SRT, VTT, ASS, old text encodings, what shows when
+  SubtitleSearch.kt          finding subtitles online without an account (the film's name → IMDb → OpenSubtitles)
+  StreamFixes.kt             streams made for one player: tokens on every request, pictures before the video
   ResumeStore.kt             where each film got to
 ```
 

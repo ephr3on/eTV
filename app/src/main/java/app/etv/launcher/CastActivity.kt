@@ -35,7 +35,7 @@ import app.etv.cast.CastService
  * | ⏭ / ⏮ | The next / previous film in the queue (without a queue: half a minute) |
  * | 1 – 9 | 10 % – 90 % of the way through; 0 starts from the beginning |
  * | Up, Down, Info | Shows the bar |
- * | Yellow, Subtitles | The next subtitles (and off); then Left / Right move them earlier / later, 0 resets |
+ * | Yellow, Subtitles | The subtitles list: Off, the film's subtitles, their timing (◀ ▶), and those found online |
  * | Green | Quality: automatic, or one of the video's qualities |
  * | Red | The queue: Up / Down, OK plays, Back closes |
  * | Blue, Audio | The next sound track, when there are several |
@@ -83,8 +83,26 @@ class CastActivity : Activity() {
     /** Left / Right add up while held; the player jumps once, when you let go. */
     private var pendingSeekMs: Long? = null
 
-    /** Just after Yellow: Left / Right move the subtitles' timing instead of the film. */
-    private var subtitleModeUntil = 0L
+    // The subtitles list (Yellow).
+    private lateinit var subsPanel: LinearLayout
+    private lateinit var subsScroll: android.widget.ScrollView
+    private lateinit var subsList: LinearLayout
+    private lateinit var subsNote: TextView
+    private var subsOpen = false
+    private var subsRows: List<SubRow> = emptyList()
+    private var subsKey = ""
+    private var subsShownKey = ""
+    private var noticeSeq = -1L
+
+    /** One line of the subtitles list. [key] keeps your place when it changes. */
+    private class SubRow(
+        val key: String,
+        val text: String,
+        val detail: String = "",
+        val pickable: Boolean = true,
+        val header: Boolean = false,
+        val action: (() -> Unit)? = null,
+    )
 
     // The queue (Red).
     private lateinit var queuePanel: LinearLayout
@@ -191,6 +209,9 @@ class CastActivity : Activity() {
         })
 
         buildQueue()
+        buildSubtitles()
+        // Messages stay on top of the lists.
+        hint.bringToFront()
 
         setContentView(root)
         openedAt = SystemClock.elapsedRealtime()
@@ -256,6 +277,198 @@ class CastActivity : Activity() {
         root.addView(osd, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
     }
 
+    private fun buildSubtitles() {
+        subsPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpi(28f), dpi(36f), dpi(28f), dpi(24f))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.RIGHT_LEFT,
+                intArrayOf(Look.withAlpha(Color.BLACK, 235), Look.withAlpha(Color.BLACK, 200)),
+            )
+            visibility = View.GONE
+        }
+        subsPanel.addView(tv(20f, 500, true, Color.WHITE).apply { text = "Subtitles" })
+        subsNote = tv(11.5f, 300, false, Look.withAlpha(Color.WHITE, 150)).apply {
+            text = "Up / Down  ·  OK chooses  ·  Back closes"
+        }
+        subsPanel.addView(subsNote, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(6f) })
+        subsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        subsScroll = android.widget.ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(subsList, FrameLayout.LayoutParams(-1, -2))
+        }
+        subsPanel.addView(subsScroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dpi(16f) })
+        root.addView(subsPanel, FrameLayout.LayoutParams(dpi(500f), -1, Gravity.END))
+    }
+
+    private fun openSubtitles() {
+        val svc = service ?: return
+        if (queueOpen) closeQueue()
+        subsOpen = true
+        subsKey = svc.subtitleChoiceId()
+        // Not looked for yet: look now (it's what you'd want, opening this).
+        val o = svc.online
+        if (svc.player.hasMedia && (o == null || o.itemId != svc.currentItemId || o.state == CastService.IDLE)) svc.searchOnline()
+        renderSubtitles(force = true)
+        subsPanel.visibility = View.VISIBLE
+        setOsd(false)
+    }
+
+    private fun closeSubtitles() {
+        subsOpen = false
+        subsPanel.visibility = View.GONE
+    }
+
+    private fun sourceName(source: String) = when (source) {
+        "page" -> "from the website"
+        "added" -> "from your phone"
+        "online", "search", "opensubtitles" -> "found online"
+        "stream" -> "in the video"
+        else -> ""
+    }
+
+    private fun subtitleRows(svc: CastService): List<SubRow> {
+        val rows = ArrayList<SubRow>()
+        val chosen = svc.subtitleChoiceId()
+        rows += SubRow("off", (if (chosen == app.etv.cast.QueueItem.OFF) "✓  " else "     ") + "Off") {
+            svc.selectSubtitle(app.etv.cast.QueueItem.OFF)
+            flashHint("Subtitles off")
+        }
+        for (o in svc.subtitleOptions()) {
+            rows += SubRow("sub:" + o.id, (if (o.id == chosen) "✓  " else "     ") + o.label, sourceName(o.source)) {
+                svc.selectSubtitle(o.id)
+                flashHint("Subtitles: ${o.label}")
+            }
+        }
+        // Timing: for eTV's own subtitles (the video's own come with theirs).
+        if (chosen != app.etv.cast.QueueItem.OFF && !svc.streamSubtitlesShown()) {
+            rows += SubRow(
+                "timing", "     " + svc.timingText(svc.subtitleDelayMs).replace("Subtitle timing: ", "Timing: "),
+                "◀ earlier  ·  ▶ later  ·  OK puts it back",
+            ) {
+                svc.moveSubtitles(0L)
+                flashHint(svc.timingText(0L))
+            }
+        }
+
+        val langs = svc.subtitleLanguages().joinToString(", ") { app.etv.cast.SubtitleSearch.language(it).second }
+        rows += SubRow("h:online", "Found online", "$langs first  ·  Customise → Cast changes that", pickable = false, header = true)
+        val o = svc.online?.takeIf { it.itemId == svc.currentItemId }
+        val castify = "In Castify on your phone: Subtitles → Change, to type the film's name"
+        when (o?.state) {
+            null, CastService.IDLE -> rows += SubRow("search", "     Look for subtitles online") { svc.searchOnline() }
+            CastService.SEARCHING -> rows += SubRow("info", "     " + o.message, pickable = false)
+            CastService.DONE -> {
+                o.match?.let { m ->
+                    rows += SubRow("info", "     For: ${m.name}" + (if (m.year.isNotEmpty()) " (${m.year})" else ""), o.message, pickable = false)
+                }
+                for (r in o.results) {
+                    val sid = o.used[r.id]
+                    val showing = sid != null && sid == chosen
+                    val state = when {
+                        o.downloading == r.id -> "Downloading…"
+                        showing -> "showing"
+                        sid != null -> "downloaded  ·  OK shows it"
+                        o.failed == r.id -> "couldn't download: try another"
+                        else -> "OK downloads it"
+                    }
+                    rows += SubRow("r:" + r.id, (if (showing) "✓  " else "     ") + r.label, state) {
+                        if (o.downloading != null) return@SubRow
+                        svc.useOnlineLater(r.id) { label, error ->
+                            if (error != null) flashHint(error) else if (label != null) flashHint("Subtitles: $label")
+                        }
+                    }
+                }
+                rows += SubRow("wrong", "     Not the right film?", castify, pickable = false)
+            }
+            else -> {
+                rows += SubRow("info", "     " + o.message, pickable = false)
+                if (o.state == CastService.ERROR) rows += SubRow("again", "     Try again") { svc.searchOnline() }
+                if (o.state != CastService.ERROR) rows += SubRow("wrong", "     " + castify, pickable = false)
+            }
+        }
+        rows += SubRow("h:phone", "From your phone", pickable = false, header = true)
+        rows += SubRow("phone", "     Castify can send a subtitle file (SRT, VTT, ASS) to the TV", pickable = false)
+        return rows
+    }
+
+    private fun renderSubtitles(force: Boolean = false) {
+        val svc = service ?: return
+        val rows = subtitleRows(svc)
+        val sig = rows.joinToString("|") { it.key + it.text + it.detail }
+        if (!force && sig == subsShownKey) return
+        subsShownKey = sig
+        subsRows = rows
+        val pickable = rows.filter { it.pickable }
+        // Your place: the same line as before, or what's chosen, or the first.
+        if (pickable.none { it.key == subsKey }) {
+            subsKey = pickable.firstOrNull { it.key == "sub:" + svc.subtitleChoiceId() }?.key
+                ?: pickable.firstOrNull { it.key == "off" && svc.subtitleChoiceId() == app.etv.cast.QueueItem.OFF }?.key
+                ?: pickable.firstOrNull()?.key ?: ""
+        }
+        subsList.removeAllViews()
+        var focusedView: View? = null
+        for (r in rows) {
+            val focused = r.pickable && r.key == subsKey
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dpi(14f), dpi(if (r.header) 16f else 9f), dpi(14f), dpi(9f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10f)
+                    setColor(if (focused) Look.withAlpha(accent, 90) else Color.TRANSPARENT)
+                }
+            }
+            row.addView(tv(if (r.header) 13f else 14.5f, if (r.header) 600 else 500, false,
+                if (r.header) Look.withAlpha(Color.WHITE, 200) else if (r.pickable) Color.WHITE else Look.withAlpha(Color.WHITE, 190)).apply {
+                text = r.text
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            if (r.detail.isNotEmpty()) {
+                row.addView(tv(11.5f, 300, false, Look.withAlpha(Color.WHITE, 150)).apply {
+                    text = if (r.header) r.detail else "     " + r.detail
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(2f) })
+            }
+            subsList.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpi(2f) })
+            if (focused) focusedView = row
+        }
+        subsList.post {
+            focusedView?.let { subsScroll.smoothScrollTo(0, (it.top - dpi(120f)).coerceAtLeast(0)) }
+        }
+    }
+
+    private fun subtitlesKey(keyCode: Int, event: KeyEvent): Boolean {
+        val svc = service ?: return true
+        val pickable = subsRows.filter { it.pickable }
+        val i = pickable.indexOfFirst { it.key == subsKey }
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> pickable.getOrNull((i - 1).coerceAtLeast(0))?.let { subsKey = it.key }
+            KeyEvent.KEYCODE_DPAD_DOWN -> pickable.getOrNull((i + 1).coerceAtMost(pickable.size - 1))?.let { subsKey = it.key }
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                if (subsKey == "timing") {
+                    val d = svc.moveSubtitles(if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -250L else 250L)
+                    flashHint(svc.timingText(d))
+                } else if (event.repeatCount == 0) {
+                    flashHint("◀ ▶ change the timing on the Timing line")
+                }
+            }
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                if (event.repeatCount == 0) pickable.getOrNull(i)?.action?.invoke()
+            }
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_PROG_YELLOW, KeyEvent.KEYCODE_CAPTIONS, KeyEvent.KEYCODE_ESCAPE -> {
+                if (event.repeatCount == 0) closeSubtitles()
+                return true
+            }
+            // The film's own keys still work.
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> { svc.player.toggle(); return true }
+            else -> return false
+        }
+        renderSubtitles(force = true)
+        return true
+    }
+
     private fun buildQueue() {
         queuePanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -281,6 +494,7 @@ class CastActivity : Activity() {
 
     private fun openQueue() {
         val svc = service ?: return
+        if (subsOpen) closeSubtitles()
         val items = svc.queueItems()
         if (items.isEmpty()) {
             flashHint("The queue is empty: add films from Castify on your phone")
@@ -402,7 +616,7 @@ class CastActivity : Activity() {
         if (service?.streamSubtitlesShown() == true) showText(text)
     }
 
-    /** eTV's own subtitles (from the page, the phone, OpenSubtitles), at this moment of the film. */
+    /** eTV's own subtitles (from the page, the phone, found online), at this moment of the film. */
     private fun showOwnSubtitles() {
         val svc = service ?: return
         if (svc.streamSubtitlesShown()) return
@@ -434,6 +648,15 @@ class CastActivity : Activity() {
             return
         }
         seenMedia = true
+
+        // What the phone did (and what was found online), said on the TV.
+        if (noticeSeq < 0L) noticeSeq = svc.noticeSeq
+        if (svc.noticeSeq != noticeSeq) {
+            noticeSeq = svc.noticeSeq
+            if (svc.noticeText.isNotEmpty() && !subsOpen) flashHint(svc.noticeText)
+        }
+        // The list follows what's found and downloaded (it only redraws when that changes).
+        if (subsOpen) renderSubtitles()
 
         if (s.seq != seq) {
             // A new video.
@@ -542,7 +765,7 @@ class CastActivity : Activity() {
             append("   Back ends")
         })
         val paused = s.state == CastPlayer.State.PAUSED || s.state == CastPlayer.State.BUFFERING
-        setOsd(!queueOpen && !calm && (paused || pendingSeekMs != null || now < osdUntil))
+        setOsd(!queueOpen && !subsOpen && !calm && (paused || pendingSeekMs != null || now < osdUntil))
     }
 
     private fun quality(h: Int) = when {
@@ -565,6 +788,15 @@ class CastActivity : Activity() {
     }
 
     private fun flashHint(text: String) {
+        // Beside a list, not over it.
+        (hint.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val g = Gravity.TOP or (if (subsOpen || queueOpen) Gravity.START else Gravity.END)
+            if (lp.gravity != g) {
+                lp.gravity = g
+                lp.marginStart = dpi(36f)
+                hint.layoutParams = lp
+            }
+        }
         hint.text = text
         hint.animate().cancel()
         hint.alpha = 1f
@@ -620,17 +852,10 @@ class CastActivity : Activity() {
         showOsd()
     }
 
-    private fun subtitleMode(now: Long = SystemClock.elapsedRealtime()) = now < subtitleModeUntil
-
-    private fun sayTiming(delayMs: Long) {
-        subtitleModeUntil = SystemClock.elapsedRealtime() + 5_000L
-        val t = if (delayMs == 0L) "as in the file" else "%+.2f s".format(delayMs / 1000.0)
-        flashHint("Subtitle timing: $t   ·   ◀ earlier   ▶ later   ·   0 resets")
-    }
-
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         val svc = service ?: return super.onKeyDown(keyCode, event)
         if (queueOpen) return queueKey(keyCode) || super.onKeyDown(keyCode, event)
+        if (subsOpen) return subtitlesKey(keyCode, event) || super.onKeyDown(keyCode, event)
         val p = svc.player
         val s = p.snapshot
         val error = s.state == CastPlayer.State.ERROR
@@ -639,7 +864,6 @@ class CastActivity : Activity() {
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> {
                 if (event.repeatCount == 0) {
-                    subtitleModeUntil = 0L
                     when {
                         error -> svc.retry()
                         upNext && s.state == CastPlayer.State.ENDED -> svc.advanceNow()
@@ -652,13 +876,11 @@ class CastActivity : Activity() {
             KeyEvent.KEYCODE_MEDIA_PLAY -> { p.play(); showOsd(); return true }
             KeyEvent.KEYCODE_MEDIA_PAUSE -> { p.pause(); showOsd(); return true }
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && subtitleMode()) sayTiming(svc.moveSubtitles(-250L))
-                else seekStep(false, event.repeatCount)
+                seekStep(false, event.repeatCount)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && subtitleMode()) sayTiming(svc.moveSubtitles(250L))
-                else seekStep(true, event.repeatCount)
+                seekStep(true, event.repeatCount)
                 return true
             }
             KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> {
@@ -684,8 +906,7 @@ class CastActivity : Activity() {
                 return true
             }
             KeyEvent.KEYCODE_0 -> {
-                if (subtitleMode()) sayTiming(svc.moveSubtitles(0L))
-                else if (!s.live) {
+                if (!s.live) {
                     jumpTo(0)
                     flashHint("From the beginning")
                 }
@@ -699,22 +920,10 @@ class CastActivity : Activity() {
                 return true
             }
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_INFO -> {
-                subtitleModeUntil = 0L
                 showOsd(); return true
             }
             KeyEvent.KEYCODE_PROG_YELLOW, KeyEvent.KEYCODE_CAPTIONS -> {
-                if (event.repeatCount == 0) {
-                    val said = svc.cycleSubtitles()
-                    val on = svc.subtitleLabel().isNotEmpty() && !svc.streamSubtitlesShown()
-                    if (on) {
-                        // Now Left / Right move them, for a few seconds.
-                        subtitleModeUntil = SystemClock.elapsedRealtime() + 5_000L
-                        flashHint("$said   ·   ◀ ▶ timing")
-                    } else {
-                        subtitleModeUntil = 0L
-                        flashHint(said)
-                    }
-                }
+                if (event.repeatCount == 0) openSubtitles()
                 return true
             }
             KeyEvent.KEYCODE_PROG_GREEN -> {
@@ -740,9 +949,8 @@ class CastActivity : Activity() {
             closeQueue()
             return
         }
-        if (subtitleMode()) {
-            subtitleModeUntil = 0L
-            hideHint.run()
+        if (subsOpen) {
+            closeSubtitles()
             return
         }
         val s = service?.player?.snapshot

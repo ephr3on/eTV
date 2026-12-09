@@ -146,7 +146,10 @@ class CastPlayer(private val context: Context) {
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(true)
-        val sources = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http))
+        // Streams some websites disguise for their own player only (a token on every request,
+        // pictures in front of the video): eTV plays them too.
+        val fixed = StreamFixes.Factory(DefaultDataSource.Factory(context, http), StreamFixes.TokenCarry.from(req.url))
+        val sources = DefaultMediaSourceFactory(fixed)
             .setLoadErrorHandlingPolicy(PatientRetries())
 
         val load = DefaultLoadControl.Builder()

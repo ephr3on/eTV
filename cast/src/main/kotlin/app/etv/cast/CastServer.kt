@@ -87,7 +87,13 @@ class CastServer(private val handle: (Request) -> Response) {
                 sock.tcpNoDelay = true
                 val input = BufferedInputStream(sock.getInputStream())
                 val out = sock.getOutputStream()
-                val req = read(input) ?: return
+                val req = try {
+                    read(input) ?: return
+                } catch (e: TooLarge) {
+                    // Answer anyway: a phone that hears nothing can't tell you what went wrong.
+                    write(out, Response(413, error("That's too big for the TV (${e.size / 1024} KB; it takes up to ${MAX_BODY / 1024 / 1024} MB).")))
+                    return
+                }
                 val res = if (req.method == "OPTIONS") {
                     Response(204, "")
                 } else {
@@ -122,7 +128,7 @@ class CastServer(private val handle: (Request) -> Response) {
             if (i > 0) headers[l.substring(0, i).trim().lowercase(Locale.ROOT)] = l.substring(i + 1).trim()
         }
         val len = headers["content-length"]?.toIntOrNull() ?: 0
-        require(len <= MAX_BODY) { "Too large" }
+        if (len > MAX_BODY) throw TooLarge(len)
         val body = ByteArray(len)
         var got = 0
         while (got < len) {
@@ -185,10 +191,13 @@ class CastServer(private val handle: (Request) -> Response) {
         else -> "Error"
     }
 
+    private class TooLarge(val size: Int) : Exception()
+
     companion object {
         private const val TAG = "eTV-cast"
         private const val MAX_HEAD = 16 * 1024
-        private const val MAX_BODY = 512 * 1024
+        // Subtitle files come as base64 (a big ASS file can be a few MB).
+        private const val MAX_BODY = 8 * 1024 * 1024
 
         fun error(message: String): String = org.json.JSONObject().put("ok", false).put("error", message).toString()
     }

@@ -49,4 +49,6 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-rtsp:1.3.1")
 
     testImplementation("junit:junit:4.13.2")
+    // The real org.json for tests on a computer (Android's own is only there on a device).
+    testImplementation("org.json:json:20240303")
 }

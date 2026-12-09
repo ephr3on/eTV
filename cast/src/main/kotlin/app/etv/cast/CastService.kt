@@ -164,7 +164,7 @@ class CastService : Service() {
     private val queue = CastQueue()
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "eTV-cast-io").apply { isDaemon = true } }
 
-    /** eTV's own subtitles for the film playing (from the page, the phone, OpenSubtitles). */
+    /** eTV's own subtitles for the film playing (from the page, the phone, found online). */
     @Volatile private var tracks: List<SubtitleTrack> = emptyList()
     private var tracksFor = -1L
 
@@ -242,6 +242,11 @@ class CastService : Service() {
         player.load(req, start, resumedFrom = if (saved != null) start else 0L, playWhenReady = !held)
         if (held) heldPlaying = true
         loadTracks(item)
+        if (online?.itemId != item.id) {
+            online = null
+            searchToken++
+            onlineChanged()
+        }
         poster = null
         session?.isActive = true
         updateSession()
@@ -316,6 +321,7 @@ class CastService : Service() {
             savePosition()
         }
         if (s.state == CastPlayer.State.PAUSED) savePosition()
+        if (s.state == CastPlayer.State.PLAYING) maybeSearchSoon()
         // The stream's own subtitles, once the stream says which it has.
         val choice = queue.current?.subtitleChoice
         if (choice != null && choice.startsWith("emb:")) {
@@ -463,7 +469,7 @@ class CastService : Service() {
     /** Yellow: the next subtitles, and after the last, none. Returns what to say. */
     fun cycleSubtitles(): String {
         val opts = subtitleOptions()
-        if (opts.isEmpty()) return "No subtitles yet: add some from Castify on your phone"
+        if (opts.isEmpty()) return "No subtitles yet"
         val i = opts.indexOfFirst { it.id == subtitleChoiceId() }
         val next = opts.getOrNull(i + 1)
         selectSubtitle(next?.id ?: QueueItem.OFF)
@@ -479,6 +485,13 @@ class CastService : Service() {
         item.subtitleDelayMs = if (deltaMs == 0L) 0L else (item.subtitleDelayMs + deltaMs).coerceIn(-600_000L, 600_000L)
         saveQueue()
         return item.subtitleDelayMs
+    }
+
+    /** "Subtitles 0.5 s later", for the screen and the phone. */
+    fun timingText(delayMs: Long): String = when {
+        delayMs == 0L -> "Subtitle timing: as in the file"
+        delayMs > 0 -> "Subtitles ${"%.2f".format(Locale.ROOT, delayMs / 1000.0).trimEnd('0').trimEnd('.')} s later"
+        else -> "Subtitles ${"%.2f".format(Locale.ROOT, -delayMs / 1000.0).trimEnd('0').trimEnd('.')} s earlier"
     }
 
     private fun subsDir() = File(filesDir, "cast-subs").apply { mkdirs() }
@@ -565,6 +578,279 @@ class CastService : Service() {
         } finally {
             c.disconnect()
         }
+    }
+
+    // ---------------- finding subtitles online ----------------
+
+    /** What the online search knows for one film (main thread). */
+    class Online(val itemId: Long) {
+        var state = IDLE
+        var query: SubtitleSearch.Query? = null
+        /** The name came from you (the phone), not from the website's title. */
+        var typed = false
+        var candidates: List<TitleMatch> = emptyList()
+        var match: TitleMatch? = null
+        var results: List<OnlineSub> = emptyList()
+        var message = ""
+        /** The one being downloaded now (an [OnlineSub] id). */
+        var downloading: String? = null
+        var failed: String? = null
+        /** Found online → its subtitles on the TV. */
+        val used = HashMap<String, String>()
+        /** Its name matched the film exactly (for telling you about it unasked). */
+        var sure = false
+    }
+
+    @Volatile var online: Online? = null
+        private set
+    /** Goes up whenever [online] changes (for the screen's list). */
+    @Volatile var onlineSeq = 0L
+        private set
+
+    private val searcher = Executors.newSingleThreadExecutor { r -> Thread(r, "eTV-cast-search").apply { isDaemon = true } }
+    private var searchToken = 0L
+    private var autoSearchFor = -1L
+
+    private fun onlineChanged() { onlineSeq++ }
+
+    /** The languages to look for, in order (Customise → Cast). */
+    fun subtitleLanguages(): List<String> {
+        val p = castPrefs()
+        return listOf(p.getString(KEY_SUB_LANG_1, "ar"), p.getString(KEY_SUB_LANG_2, "en"))
+            .mapNotNull { it?.trim()?.lowercase(Locale.ROOT)?.takeIf { l -> l.isNotEmpty() && l != "none" } }
+            .distinct().ifEmpty { listOf("en") }
+    }
+
+    private fun languageNames(langs: List<String>) = langs.joinToString(" or ") { SubtitleSearch.language(it).second }
+
+    /** What the film playing would be searched as. */
+    private fun guessQuery(item: QueueItem) =
+        SubtitleSearch.queryFor(item.request.title, item.request.page, item.request.site)
+
+    private fun describe(m: TitleMatch, q: SubtitleSearch.Query?): String {
+        val name = m.name + (if (m.year.isNotEmpty()) " (${m.year})" else "")
+        return if (m.type == "series" && q?.episode != null) "$name, season ${q.season ?: 1} episode ${q.episode}" else name
+    }
+
+    /**
+     * Looks for subtitles for the film playing: as [typed] (a name you gave), or [chosen] (one of
+     * the films it found), or else from the website's title. Main thread; the answer comes later.
+     */
+    fun searchOnline(typed: SubtitleSearch.Query? = null, chosen: TitleMatch? = null): Online? {
+        val item = queue.current?.takeIf { player.hasMedia } ?: return null
+        val o = online?.takeIf { it.itemId == item.id } ?: Online(item.id).also { online = it }
+        if (typed != null) o.typed = true
+        val q = typed ?: o.query?.takeIf { o.typed } ?: guessQuery(item)
+        o.query = q
+        o.failed = null
+        val token = ++searchToken
+        if (q.name.isBlank()) {
+            o.state = NEED_NAME
+            o.message = "The website doesn't say which film this is. Type its name in Castify on your phone."
+            onlineChanged()
+            return o
+        }
+        o.state = SEARCHING
+        o.results = emptyList()
+        if (chosen == null) {
+            o.match = null
+            o.candidates = emptyList()
+            o.message = "Looking for subtitles for “$q”…"
+        } else {
+            o.match = chosen
+            o.message = "Looking for subtitles for ${describe(chosen, q)}…"
+        }
+        onlineChanged()
+        val langs = subtitleLanguages()
+        searcher.execute {
+            val answer = try {
+                Result.success(SubtitleSearch.search(q, langs, chosen))
+            } catch (e: Exception) {
+                Log.i(TAG, "subtitle search: $e")
+                Result.failure<SubtitleSearch.Result>(e)
+            }
+            handler.post {
+                if (token != searchToken || online !== o) return@post
+                answer.onSuccess { r -> searchDone(o, q, r, langs, chosen) }
+                answer.onFailure { e ->
+                    o.state = ERROR
+                    val said = e.message.orEmpty()
+                    o.message = if (said.startsWith("the subtitle service answered")) {
+                        "The subtitle service isn't answering right now (${said.substringAfterLast(' ')}). Try again in a minute."
+                    } else {
+                        "The TV couldn't reach the subtitle service. Check the TV's internet connection, then try again."
+                    }
+                }
+                onlineChanged()
+            }
+        }
+        return o
+    }
+
+    private fun searchDone(o: Online, q: SubtitleSearch.Query, r: SubtitleSearch.Result, langs: List<String>, chosen: TitleMatch?) {
+        if (chosen == null || o.candidates.isEmpty()) o.candidates = r.candidates
+        o.match = r.match
+        o.results = r.subtitles
+        val m = r.match
+        o.sure = m != null && (chosen != null || o.typed || SubtitleSearch.sameName(m.name, q.name))
+        when {
+            m == null -> {
+                o.state = NOT_FOUND
+                o.message = "No film or series called “${q.name}” was found. Type its English name in Castify on your phone."
+            }
+            r.subtitles.isEmpty() -> {
+                o.state = NOT_FOUND
+                o.message = "Found ${describe(m, q)}, but nobody has shared subtitles for it yet." +
+                    if (o.candidates.size > 1) " Wrong film? Choose another in Castify." else ""
+            }
+            r.subtitles.none { it.language in langs } -> {
+                o.state = DONE
+                o.message = "No ${languageNames(langs)} subtitles for ${describe(m, q)} yet: these are in other languages."
+            }
+            else -> {
+                o.state = DONE
+                o.message = "${r.subtitles.size} found for ${describe(m, q)}"
+            }
+        }
+        // Found by itself, for a film with nothing to show: say so once (it's never put on unasked).
+        if (o.state == DONE && o.sure && !o.typed && chosen == null && queue.currentId == o.itemId &&
+            subtitleChoiceId() == QueueItem.OFF && r.subtitles.any { it.language in langs }
+        ) {
+            val lang = r.subtitles.first().languageName
+            notice("$lang subtitles found online · press the yellow button")
+        }
+    }
+
+    /** A while after a film starts, its subtitles are looked for (nothing is put on by itself). */
+    private fun maybeSearchSoon() {
+        val item = queue.current ?: return
+        if (autoSearchFor == item.id) return
+        autoSearchFor = item.id
+        val id = item.id
+        handler.postDelayed({
+            val s = player.snapshot
+            if (queue.currentId == id && player.hasMedia && !s.live && !s.audioOnly &&
+                (online?.itemId != id || online?.state == IDLE)
+            ) {
+                searchOnline()
+            }
+        }, AUTO_SEARCH_MS)
+    }
+
+    /**
+     * Downloads one of the subtitles found online and shows it (again, if it was downloaded
+     * before). Worker thread (it waits for the download); returns its name.
+     */
+    fun useOnline(id: String): String {
+        class Job(val o: Online, val item: QueueItem, val sub: OnlineSub)
+        var shown: String? = null
+        val job = onMain {
+            val o = online ?: throw IllegalArgumentException("Look for subtitles first.")
+            val item = queue.current?.takeIf { it.id == o.itemId && player.hasMedia }
+                ?: throw IllegalArgumentException("That film isn't playing any more.")
+            val sub = o.results.firstOrNull { it.id == id }
+                ?: throw IllegalArgumentException("That one isn't in the list any more: look again.")
+            val had = o.used[id]?.takeIf { sid -> item.subtitles.any { it.id == sid } }
+            if (had != null) {
+                selectSubtitle(had)
+                shown = sub.label
+                onlineChanged()
+                null
+            } else {
+                if (o.downloading != null && o.downloading != id) throw IllegalArgumentException("Another one is downloading: a moment.")
+                o.downloading = id
+                o.failed = null
+                onlineChanged()
+                Job(o, item, sub)
+            }
+        }
+        shown?.let { return it }
+        job ?: throw IllegalStateException("The TV is busy: try again.")
+        try {
+            val bytes = try {
+                download(job.sub.url, null)
+            } catch (e: Exception) {
+                throw IllegalArgumentException("The TV couldn't download ${job.sub.label}. Try another one.")
+            }
+            val saved = saveSub(bytes, job.sub.label, job.sub.language, null, "online")
+                ?: throw IllegalArgumentException("${job.sub.label} had no subtitles in it. Try another one.")
+            onMain {
+                job.o.downloading = null
+                job.o.used[id] = saved.id
+                job.item.subtitles += saved
+                job.item.subtitleChoice = saved.id
+                job.item.subtitleDelayMs = 0L
+                if (queue.currentId == job.item.id) loadTracks(job.item)
+                saveQueue()
+                onlineChanged()
+            }
+            return job.sub.label
+        } catch (e: Exception) {
+            onMain {
+                if (job.o.downloading == id) job.o.downloading = null
+                job.o.failed = id
+                onlineChanged()
+            }
+            throw e
+        }
+    }
+
+    /** For the TV's list: [useOnline] without waiting. [done] gets null, or what went wrong (main thread). */
+    fun useOnlineLater(id: String, done: (String?, String?) -> Unit) {
+        searcher.execute {
+            val r = try {
+                Result.success(useOnline(id))
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            handler.post { done(r.getOrNull(), r.exceptionOrNull()?.message) }
+        }
+    }
+
+    private fun matchJson(m: TitleMatch) = JSONObject()
+        .put("id", m.id).put("name", m.name).put("year", m.year).put("type", m.type).put("poster", m.poster ?: "")
+
+    private fun queryJson(q: SubtitleSearch.Query) = JSONObject()
+        .put("name", q.name).put("year", q.year ?: "").put("season", q.season ?: 0).put("episode", q.episode ?: 0)
+        .put("text", q.toString())
+
+    /** The online search, for the phone (main thread). */
+    private fun onlineJson(): JSONObject {
+        val item = queue.current?.takeIf { player.hasMedia }
+        val j = JSONObject().put("ok", true).put("playing", item != null)
+            .put("languages", JSONArray(subtitleLanguages().map { SubtitleSearch.language(it).second }))
+        if (item == null) return j.put("state", IDLE).put("message", "Nothing is playing on the TV.")
+        val o = online?.takeIf { it.itemId == item.id }
+        if (o == null) return j.put("state", IDLE).put("query", queryJson(guessQuery(item)))
+        val choice = subtitleChoiceId()
+        return j.put("state", o.state).put("message", o.message)
+            .put("query", queryJson(o.query ?: guessQuery(item)))
+            .put("typed", o.typed)
+            .apply { o.match?.let { put("match", matchJson(it)) } }
+            .put("candidates", JSONArray().apply { o.candidates.forEach { put(matchJson(it)) } })
+            .put("downloading", o.downloading ?: "")
+            .put("results", JSONArray().apply {
+                o.results.forEach { r ->
+                    val sid = o.used[r.id]
+                    put(JSONObject().put("id", r.id).put("label", r.label).put("language", r.language)
+                        .put("languageName", r.languageName).put("number", r.number)
+                        .put("downloaded", sid != null).put("showing", sid != null && sid == choice)
+                        .put("failed", o.failed == r.id))
+                }
+            })
+    }
+
+    // ---------------- notices ----------------
+
+    /** Something the phone did, for the TV to say (the player screen shows it, if it's up). */
+    @Volatile var noticeText = ""
+        private set
+    @Volatile var noticeSeq = 0L
+        private set
+
+    fun notice(text: String) {
+        noticeText = text
+        noticeSeq++
     }
 
     // ---------------- keeping the queue ----------------
@@ -844,11 +1130,52 @@ class CastService : Service() {
                 }
                 ok(onMain { queueJson() }!!)
             }
-            // Subtitles for the film playing: a file from the phone, or a link (OpenSubtitles).
+            // Subtitles for the film playing: a file from the phone, or a link.
             "/subtitles" -> {
                 if (r.method != "POST") return CastServer.Response(405, CastServer.error("POST the subtitles"))
                 val saved = addSubtitles(JSONObject(r.body))
-                ok(status().put("added", saved.id))
+                notice("Subtitles from your phone: ${saved.label}")
+                ok(status().put("added", saved.id).put("message", "Showing ${saved.label} on the TV"))
+            }
+            // Finding subtitles online (no account needed): what it found so far. It starts looking
+            // if it hasn't yet.
+            "/subtitles/online" -> ok(onMain {
+                val item = queue.current?.takeIf { player.hasMedia }
+                if (item != null && (online?.itemId != item.id || online?.state == IDLE)) searchOnline()
+                onlineJson()
+            }!!)
+            // {"name": "Breaking Bad", "season": 2, "episode": 5, "year": "2008"}: look for that instead
+            // (no name: from the website's title again).
+            "/subtitles/online/search" -> {
+                val o = JSONObject(r.body.ifBlank { "{}" })
+                val name = o.optString("name").trim()
+                val q = if (name.isEmpty()) null else SubtitleSearch.parse(name).let { p ->
+                    val episode = o.optInt("episode", 0).takeIf { it > 0 } ?: p.episode
+                    val season = o.optInt("season", 0).takeIf { it > 0 } ?: p.season ?: episode?.let { 1 }
+                    SubtitleSearch.Query(p.name.ifBlank { name }, o.optString("year").trim().ifEmpty { null } ?: p.year, season, episode)
+                }
+                ok(onMain {
+                    if (q == null) online?.let { it.typed = false }
+                    searchOnline(q) ?: throw IllegalArgumentException("Nothing is playing on the TV yet: send the film first.")
+                    onlineJson()
+                }!!)
+            }
+            // {"id": "tt0903747"}: it's this one of the films found.
+            "/subtitles/online/match" -> {
+                val id = JSONObject(r.body.ifBlank { "{}" }).optString("id")
+                ok(onMain {
+                    val o = online ?: throw IllegalArgumentException("Look for subtitles first.")
+                    val m = o.candidates.firstOrNull { it.id == id } ?: throw IllegalArgumentException("That film isn't in the list any more.")
+                    searchOnline(o.query, m)
+                    onlineJson()
+                }!!)
+            }
+            // {"id": ...}: download one that was found, and show it.
+            "/subtitles/online/use" -> {
+                val id = JSONObject(r.body.ifBlank { "{}" }).optString("id")
+                val label = useOnline(id)
+                notice("Subtitles: $label")
+                ok(onMain { onlineJson() }!!.put("message", "Showing $label on the TV"))
             }
             else -> CastServer.Response(404, CastServer.error("Not here. Try POST /cast"))
         }
@@ -867,12 +1194,21 @@ class CastService : Service() {
             "next" -> if (playNext(show = true)) null else "Nothing after this in the queue"
             "previous" -> if (playPrevious(show = true)) null else "Nothing before this in the queue"
             // value: a height (720), or 0 for automatic.
-            "quality" -> { setQuality(value.toInt()); if (value.toInt() == 0) "Quality: automatic" else "Quality: ${value.toInt()}p" }
-            "subtitles" -> cycleSubtitles()
+            "quality" -> {
+                setQuality(value.toInt())
+                (if (value.toInt() == 0) "Quality: automatic" else "Quality: ${value.toInt()}p").also(::notice)
+            }
+            "subtitles" -> cycleSubtitles().also(::notice)
             // "id": one of status's subtitles, or "off".
-            "subtitle" -> { selectSubtitle(o.optString("id").ifBlank { QueueItem.OFF }); null }
+            "subtitle" -> {
+                selectSubtitle(o.optString("id").ifBlank { QueueItem.OFF })
+                (subtitleLabel().takeIf { subtitleChoiceId() != QueueItem.OFF }?.let { "Subtitles: $it" } ?: "Subtitles off").also(::notice)
+            }
             // value: seconds later (+) or earlier (−), added to what it was; 0 puts it back.
-            "subtitledelay" -> { val d = moveSubtitles((value * 1000).toLong()); "Subtitle timing: ${"%+.1f".format(d / 1000.0)} s" }
+            "subtitledelay" -> {
+                val d = moveSubtitles((value * 1000).toLong())
+                timingText(d).also(::notice)
+            }
             "audio" -> player.cycleAudio()
             "show" -> { if (player.hasMedia) launchScreen(); null }
             else -> throw IllegalArgumentException(
@@ -903,6 +1239,12 @@ class CastService : Service() {
             .put("subtitleDelay", subtitleDelayMs / 1000.0)
             .put("subtitles", JSONArray().apply {
                 subtitleOptions().forEach { put(JSONObject().put("id", it.id).put("label", it.label).put("lang", it.language ?: "").put("source", it.source)) }
+            })
+            .put("online", JSONObject().apply {
+                val o = online?.takeIf { it.itemId == queue.currentId && player.hasMedia }
+                put("state", o?.state ?: IDLE)
+                put("count", o?.results?.size ?: 0)
+                o?.match?.let { put("match", it.name) }
             })
             .put("queue", JSONObject()
                 .put("count", queue.items.size)
@@ -1151,6 +1493,17 @@ class CastService : Service() {
         const val CAST_PREFS = "cast"
         const val KEY_QUALITY = "quality"
         const val KEY_AUTOPLAY = "autoplay"
+        const val KEY_SUB_LANG_1 = "sub_lang_1"
+        const val KEY_SUB_LANG_2 = "sub_lang_2"
+
+        // The online search's states.
+        const val IDLE = "idle"
+        const val SEARCHING = "searching"
+        const val DONE = "done"
+        const val NOT_FOUND = "notfound"
+        const val NEED_NAME = "needname"
+        const val ERROR = "error"
+        private const val AUTO_SEARCH_MS = 4_000L
         /** "Up next" shows this long before the next film starts (when the screen is on). */
         const val UP_NEXT_MS = 6_000L
         /** A film that won't play: this long before the next one. */
