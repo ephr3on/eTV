@@ -30,6 +30,7 @@ import android.view.View
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import app.etv.cast.CastService
 import com.flymop.airplaytv.service.AirPlayService
 
 /**
@@ -152,19 +153,28 @@ class NowPlayingWatcher(private val context: Context, private val onChange: (Now
 
     private fun setControllers(list: List<MediaController>) {
         controllers.forEach { try { it.unregisterCallback(callback) } catch (_: Exception) {} }
-        // Other apps; and from eTV itself only AirPlay (music from an iPhone, say), never the athan.
+        // Other apps; and from eTV itself only AirPlay (music from an iPhone, say) and Cast (a film
+        // sent from a phone), never the athan.
         controllers = list.filter { it.packageName != context.packageName || isAirPlay(it) }
         controllers.forEach { it.registerCallback(callback, handler) }
         evaluate()
     }
 
     /**
-     * eTV's own session that is AirPlay's, not the athan's. A session's tag can only be read from
-     * Android 11; before that, the athan's is the one that names eTV as its artist.
+     * eTV's own session that is AirPlay's or Cast's, not the athan's. A session's tag can only be read
+     * from Android 11; before that, the athan's is the one that names eTV as its artist.
      */
     private fun isAirPlay(c: MediaController): Boolean = try {
-        if (Build.VERSION.SDK_INT >= 30) c.tag == AirPlayService.SESSION_TAG
+        if (Build.VERSION.SDK_INT >= 30) c.tag == AirPlayService.SESSION_TAG || c.tag == CastService.SESSION_TAG
         else c.metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST) != "eTV"
+    } catch (_: Exception) {
+        false
+    }
+
+    /** eTV's Cast session (a film sent from a phone), rather than AirPlay's. */
+    private fun isCast(c: MediaController): Boolean = try {
+        (Build.VERSION.SDK_INT >= 30 && c.tag == CastService.SESSION_TAG) ||
+            c.metadata?.getString(CastService.META_KIND) == "cast"
     } catch (_: Exception) {
         false
     }
@@ -202,7 +212,7 @@ class NowPlayingWatcher(private val context: Context, private val onChange: (Now
         val md = c.metadata
         val st = c.playbackState
         val pkg = c.packageName
-        val (app, icon) = if (pkg == context.packageName) "AirPlay" to null else appCache.getOrPut(pkg) {
+        val (app, icon) = if (pkg == context.packageName) (if (isCast(c)) "Cast" else "AirPlay") to null else appCache.getOrPut(pkg) {
             val pm = context.packageManager
             try {
                 val ai = pm.getApplicationInfo(pkg, 0)

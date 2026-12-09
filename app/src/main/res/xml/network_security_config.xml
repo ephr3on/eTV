@@ -2,14 +2,18 @@
 <!--
   Older Android TVs don't know Let's Encrypt's newer roots yet, and some sites eTV downloads from
   (archive.org's file servers: the athan recordings and the dua) already use them. So eTV also
-  trusts Let's Encrypt's own roots, from res/raw, alongside the TV's usual ones. Nothing else changes:
-  every connection is still HTTPS and still checked.
+  trusts Let's Encrypt's own roots, from res/raw, alongside the TV's usual ones. Every HTTPS
+  connection is still checked.
 
-  The one exception is the TV itself: AirPlay videos (from Safari, YouTube, ...) are handed to the
-  player through a small server inside eTV, at http://localhost, which never leaves the TV.
+  AirPlay videos (from Safari, YouTube, ...) are handed to the player through a small server inside
+  eTV, at http://localhost, which never leaves the TV.
+
+  The other exception is eTV Cast: a film sent from a phone plays from whatever link its website
+  uses, and a few video servers still use plain http. So plain http is allowed for those links. eTV's
+  own downloads (updates, prayer times, recordings) are all https links, and stay that way.
 -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false">
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
             <certificates src="@raw/isrg_root_x1" />

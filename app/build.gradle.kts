@@ -13,7 +13,7 @@ android {
         targetSdk = 35
         // GitHub sets ETV_VERSION_CODE (100 + the build number) so every build counts as newer.
         versionCode = System.getenv("ETV_VERSION_CODE")?.toIntOrNull() ?: 6
-        versionName = "2.1.3"
+        versionName = "2.2.0"
     }
 
     // One fixed key, so every new build installs over the previous one.
@@ -80,10 +80,12 @@ android {
 }
 
 // No libraries on purpose for the launcher itself: plain Android Views keep it tiny and quick to
-// start. The one exception is AirPlay (the airplay module), which needs a real media engine.
+// start. The exceptions are AirPlay (the airplay module) and Cast (the cast module), which need a
+// real media engine; both run in processes of their own.
 // (junit and robolectric are only for the screenshot test; they never go into the APK.)
 dependencies {
     implementation(project(":airplay"))
+    implementation(project(":cast"))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
 }

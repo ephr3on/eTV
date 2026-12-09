@@ -4,7 +4,8 @@ A home screen with arched-door app tiles, a quiet clock and greeting, today's pr
 moves on its own. No ads, no autoplaying previews, and no libraries in the launcher itself. It connects to this
 repository on GitHub to look for a new version of itself (you can switch that off), and, for the athan, to the
 prayer-time source you choose and the Internet Archive for the recordings you pick. It's also an AirPlay
-receiver: your iPhone, iPad or Mac can show its screen, a video or music on the TV whenever you like.
+receiver: your iPhone, iPad or Mac can show its screen, a video or music on the TV whenever you like. And
+with **eTV Cast**, a film from a website in Safari plays on the TV by itself: the phone only sends the link.
 
 ## Themes
 
@@ -172,6 +173,65 @@ ALAC decoder, Oboe, Media3), in `airplay/`. It runs in a process of its own, so 
 screen down; if it ever stops, going Home starts it again. It keeps the TV awake only while a device is
 connected. It needs Android 8 or newer (older TVs still run eTV, without AirPlay). See `airplay/NOTICE.md`.
 
+## eTV Cast
+
+A film or video from a website, sent from Safari on your iPhone (with the **Castify** extension), and then
+played by the TV itself. Unlike AirPlay, the phone isn't part of it once the film starts: lock it, close
+Safari, leave the house; the film plays on, and the remote does everything.
+
+The phone sends the video's link together with the headers the website's own player used (Referer, Origin,
+the browser's name, cookies), so the video's server answers the TV like it answers the website. Subtitle
+files the website uses (WebVTT, SubRip, ASS) come along too.
+
+| On the Cast screen | What it does |
+|---|---|
+| OK, Play / Pause | Pause / play (after an error: try again) |
+| Left / Right, ◀◀ / ▶▶ | 10 seconds back / on; hold for 30 seconds, then 1 minute steps. It jumps once you let go |
+| P+ / P− (Page up / down) | 5 minutes on / back |
+| ⏭ / ⏮ | Half a minute on / back |
+| 1 – 9 | 10 % – 90 % of the way through; **0** starts from the beginning |
+| Up / Down / Info | Shows the bar (time, quality, subtitles) |
+| Yellow, Subtitles | The next subtitles, and off |
+| Blue, Audio | The next sound track, when there are several |
+| Back | Hides the bar, then ends the film |
+| Stop | Ends the film |
+| Home | Leaves it playing: it's in **Now playing** on the home screen |
+
+- **Carrying on.** A film you stop part-way carries on from there the next time you send it (from the same
+  page), a few seconds early so you find your place. **0** starts it from the beginning instead.
+- **Smooth on slow servers.** It keeps up to a minute and a half ahead (80 MB at most), and the last 15
+  seconds behind, so going back is instant. It waits longer than usual for a slow server and, when the
+  network hiccups, tries again by itself from the same moment.
+- **When a link expires** (the website's links often only last a few hours), the TV says so; sending it
+  again from the phone carries on where it stopped.
+- **During the athan** it pauses like everything else, and carries on afterwards.
+- **Copy-protected (DRM) videos** (Netflix, Disney+, ...) can't be sent this way; the TV says so.
+
+**Customise → Cast**: on / off, subtitle size, and the TV's address for setting up Castify by hand.
+
+### For senders: the little web API
+
+The TV listens on port **7171** and announces itself on the home network as `_etvcast._tcp` (Bonjour),
+with the same name as AirPlay. Anything that can send JSON can use it, so you can try it from a Mac:
+
+```sh
+curl -X POST http://<TV-IP>:7171/cast -H 'Content-Type: application/json' -d '{
+  "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+  "title": "Big Buck Bunny",
+  "headers": { "Referer": "https://example.com/" }
+}'
+```
+
+| Request | What it does |
+|---|---|
+| `POST /cast` | Plays a video: `url` (required), `type` (`hls`, `dash`, `mp4`; guessed otherwise), `title`, `page` (the page it came from, for carrying on), `headers`, `subtitles` (`[{url, label, lang, type}]`), `start` (seconds; leave it out to carry on), `poster` |
+| `GET /status` | What's playing: `state`, `title`, `position`, `duration`, `error`, ... |
+| `POST /control` | `{"action": "play" \| "pause" \| "toggle" \| "seek" \| "seekBy" \| "stop" \| "subtitles" \| "audio", "value": seconds}` |
+| `POST /stop` | Ends it |
+| `GET /` | Who's there: `{"app": "eTV", "name": ..., "api": 1}` |
+
+Like AirPlay without a code, anyone on the home Wi-Fi can send a video to the TV.
+
 ## Making the Home button open eTV
 
 Philips and many other TVs open their own home screen when you press Home, even after you choose another
@@ -297,6 +357,9 @@ app/src/main/java/app/etv/launcher/
   AirPlay.kt            AirPlay on eTV's side: starting the receiver, the athan, its status
   AirPlayActivity.kt    the AirPlay screen: a mirrored screen, a video and its bar, music, the code
   AirPlaySettings.kt    Customise → AirPlay
+  Cast.kt               eTV Cast on eTV's side: starting it, the athan, its status
+  CastActivity.kt       the Cast screen: the film, its bar, subtitles, the remote
+  CastSettings.kt       Customise → Cast
 fakeplayer/                  a stand-in film app, only for the athan rehearsal on an emulator
 scripts/athan-e2e.sh         that rehearsal (.github/workflows/e2e.yml, for branches e2e*)
   BootReceiver.kt       opens eTV when the TV starts
@@ -315,6 +378,12 @@ scripts/airplay-e2e.sh       AirPlay on the emulator: starts, answers, announces
 airplay/                     the AirPlay receiver (GPLv3, from flymop/airplay-tv; see airplay/NOTICE.md)
   src/main/kotlin/           the service, the native bridge, video and sound, Bonjour, the sender's remote control
   src/main/cpp/              the JNI bridge and sound engine; third_party/ (submodules) and patches/ for them
+cast/                        eTV Cast (Media3): the web API, the player, the media session, carrying on
+  CastService.kt             always listening on port 7171 (_etvcast._tcp), the session, the athan
+  CastPlayer.kt              the player: the website's headers on every request, buffering, retries, tracks
+  CastServer.kt              a very small web server (no libraries)
+  CastRequest.kt             what a phone sends
+  ResumeStore.kt             where each film got to
 ```
 
 minSdk 21 (Android TV 5.0+; AirPlay from Android 8), targetSdk 35.

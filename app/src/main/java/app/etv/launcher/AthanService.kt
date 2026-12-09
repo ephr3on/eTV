@@ -355,6 +355,8 @@ class AthanService : Service() {
         // AirPlay (part of eTV, so pauseOthers skips it): its screen stays behind the athan's, and
         // when things pause it goes quiet too, with anything sent meanwhile, until the athan is over.
         AirPlay.holdForAthan(this, quiet = p.athanPause)
+        // Cast (a film sent from a phone) is part of eTV too: it waits the same way.
+        Cast.holdForAthan(this, quiet = p.athanPause)
         if (p.athanPause) {
             val soundBefore = audio().isMusicActive
             pauseOthers()
@@ -716,6 +718,7 @@ class AthanService : Service() {
         if (resume) resumeOthers(packages, was, byKey)
         // After the athan screen has gone, so AirPlay's screen can come back over it.
         AirPlay.releaseAfterAthan(this, resume)
+        Cast.releaseAfterAthan(this, resume)
         started = false
         try { wake?.release() } catch (_: Exception) {}
         wake = null

@@ -240,6 +240,8 @@ class MainActivity : EtvActivity() {
 
         // AirPlay: always listening for Apple devices (while it's on in Customise).
         AirPlay.ensureRunning(this)
+        // Cast: always listening for films sent from a phone (Castify in Safari).
+        Cast.ensureRunning(this)
 
         // First run: offer the Home button setup once, only if Home doesn't reach eTV yet.
         if (!prefs.setupShown) {
