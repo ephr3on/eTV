@@ -185,13 +185,15 @@ files the website uses (WebVTT, SubRip, ASS) come along too.
 
 | On the Cast screen | What it does |
 |---|---|
-| OK, Play / Pause | Pause / play (after an error: try again) |
+| OK, Play / Pause | Pause / play (after an error: try again; at "Up next": play it now) |
 | Left / Right, ◀◀ / ▶▶ | 10 seconds back / on; hold for 30 seconds, then 1 minute steps. It jumps once you let go |
 | P+ / P− (Page up / down) | 5 minutes on / back |
-| ⏭ / ⏮ | Half a minute on / back |
+| ⏭ / ⏮ | The next / previous film in the queue (without a queue: half a minute) |
 | 1 – 9 | 10 % – 90 % of the way through; **0** starts from the beginning |
-| Up / Down / Info | Shows the bar (time, quality, subtitles) |
-| Yellow, Subtitles | The next subtitles, and off |
+| Up / Down / Info | Shows the bar (time, quality, subtitles, what's next) |
+| Green | Quality: automatic, or one of the video's qualities (it carries over to the next films) |
+| Yellow, Subtitles | The next subtitles, and off. Then, for a few seconds, Left / Right move them earlier / later (0 resets) |
+| Red | The queue: Up / Down, OK plays a film, Back closes |
 | Blue, Audio | The next sound track, when there are several |
 | Back | Hides the bar, then ends the film |
 | Stop | Ends the film |
@@ -199,6 +201,17 @@ files the website uses (WebVTT, SubRip, ASS) come along too.
 
 - **Carrying on.** A film you stop part-way carries on from there the next time you send it (from the same
   page), a few seconds early so you find your place. **0** starts it from the beginning instead.
+- **The queue.** Films added from the phone play one after the other ("Up next" shows for a few seconds; OK
+  plays it at once). It's kept when the TV is switched off. A film whose link has expired by its turn is
+  skipped, and sending it again from the same page fixes it in place rather than adding it twice. A film's
+  subtitles are kept on the TV as soon as it's queued, so they don't expire.
+- **Quality.** For streams that come in several (most HLS and DASH): automatic, or one chosen with Green or
+  from the phone, which then holds for the next films too (Customise → Cast sets the usual one).
+- **Subtitles.** eTV draws them itself: the website's, files sent from the phone, and ones found on
+  OpenSubtitles (from Castify). SubRip, WebVTT and ASS, in any text encoding (old Arabic, Cyrillic and other
+  files read right), and their timing can be moved while the film plays. Subtitles inside the stream work too.
+- **Every kind of stream:** HLS, DASH, Smooth Streaming, RTSP, live streams, and files: MP4, MKV, WebM, TS,
+  FLV, and sound only (MP3, AAC, M4A, OGG, FLAC, WAV: the TV shows a calm screen).
 - **Smooth on slow servers.** It keeps up to a minute and a half ahead (80 MB at most), and the last 15
   seconds behind, so going back is instant. It waits longer than usual for a slow server and, when the
   network hiccups, tries again by itself from the same moment.
@@ -207,7 +220,8 @@ files the website uses (WebVTT, SubRip, ASS) come along too.
 - **During the athan** it pauses like everything else, and carries on afterwards.
 - **Copy-protected (DRM) videos** (Netflix, Disney+, ...) can't be sent this way; the TV says so.
 
-**Customise → Cast**: on / off, subtitle size, and the TV's address for setting up Castify by hand.
+**Customise → Cast**: on / off, the usual quality, playing the queue, subtitle size, and the TV's address
+for setting up Castify by hand.
 
 ### For senders: the little web API
 
@@ -224,10 +238,14 @@ curl -X POST http://<TV-IP>:7171/cast -H 'Content-Type: application/json' -d '{
 
 | Request | What it does |
 |---|---|
-| `POST /cast` | Plays a video: `url` (required), `type` (`hls`, `dash`, `mp4`; guessed otherwise), `title`, `page` (the page it came from, for carrying on), `headers`, `subtitles` (`[{url, label, lang, type}]`), `start` (seconds; leave it out to carry on), `poster` |
-| `GET /status` | What's playing: `state`, `title`, `position`, `duration`, `error`, ... |
-| `POST /control` | `{"action": "play" \| "pause" \| "toggle" \| "seek" \| "seekBy" \| "stop" \| "subtitles" \| "audio", "value": seconds}` |
-| `POST /stop` | Ends it |
+| `POST /cast` | Plays a video now (the queue follows): `url` (required), `type` (`hls`, `dash`, `smooth`, `rtsp`, `mp4`, `mkv`, `ts`, `mp3`, ...; guessed otherwise), `title`, `page` (the page it came from, for carrying on), `headers`, `subtitles` (`[{url, label, lang, type}]`), `start` (seconds; leave it out to carry on), `poster` |
+| `POST /queue` | The same, added at the end of the queue (it plays at once if nothing does) |
+| `GET /queue` | The queue: `items` (`id`, `title`, `site`, `state`, `current`) |
+| `POST /queue/play`, `/queue/remove`, `/queue/move`, `/queue/clear`, `/queue/next`, `/queue/previous` | `{"id": ...}` (and `"to"` for move: 0 is next) |
+| `POST /subtitles` | Subtitles for what's playing: `url`, `content` (text) or `base64` (the file), with `name`, `label`, `lang`, `type` |
+| `GET /status` | What's playing: `state`, `title`, `position`, `duration`, `quality`, `qualities`, `subtitles`, `subtitle`, `subtitleDelay`, `queue`, `error`, ... |
+| `POST /control` | `{"action": ..., "value": ...}`: `play`, `pause`, `toggle`, `seek` / `seekBy` (seconds), `stop`, `next`, `previous`, `quality` (a height, 0 = automatic), `subtitles` (the next), `subtitle` (with `"id"`; `"off"`), `subtitleDelay` (seconds added; 0 resets), `audio` |
+| `POST /stop` | Ends it (the queue stays) |
 | `GET /` | Who's there: `{"app": "eTV", "name": ..., "api": 1}` |
 
 Like AirPlay without a code, anyone on the home Wi-Fi can send a video to the TV.
@@ -383,6 +401,8 @@ cast/                        eTV Cast (Media3): the web API, the player, the med
   CastPlayer.kt              the player: the website's headers on every request, buffering, retries, tracks
   CastServer.kt              a very small web server (no libraries)
   CastRequest.kt             what a phone sends
+  CastQueue.kt               the queue: playing now, up next, a film sent again
+  Subtitles.kt               eTV's own subtitles: SRT, VTT, ASS, old text encodings, what shows when
   ResumeStore.kt             where each film got to
 ```
 

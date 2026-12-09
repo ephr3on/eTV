@@ -1,7 +1,6 @@
 package app.etv.cast
 
 import android.content.Context
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -67,11 +66,14 @@ class CastPlayer(private val context: Context) {
         val resumedFromMs: Long = 0,
         /** Goes up with every new video, so a screen can tell a new one from the old. */
         val seq: Long = 0,
-        /** The subtitles shown now ("" when none), and whether there are any to choose. */
-        val subtitle: String = "",
-        val hasSubtitles: Boolean = false,
         val audio: String = "",
         val audioChoices: Int = 0,
+        /** The qualities the video comes in (heights, highest first), and the one chosen (0: automatic). */
+        val qualities: List<Int> = emptyList(),
+        val quality: Int = 0,
+        /** Sound only (a radio stream, a song): nothing to show but a calm screen. */
+        val audioOnly: Boolean = false,
+        val bitrate: Int = 0,
     )
 
     private val handler = Handler(Looper.getMainLooper())
@@ -93,6 +95,14 @@ class CastPlayer(private val context: Context) {
 
     @Volatile var snapshot = Snapshot()
         private set
+
+    /**
+     * The quality chosen with the remote or the phone (a height like 720; 0: automatic). It carries
+     * over to the next film: the nearest quality it has, at or below this one.
+     */
+    var preferredHeight = 0
+        private set
+    private var qualityApplied = false
 
     /** Something changed that the media session or a screen should know about (main thread). */
     var onChange: (() -> Unit)? = null
@@ -123,6 +133,8 @@ class CastPlayer(private val context: Context) {
         aspect = 16f / 9f
         videoHeight = 0
         resumedFromMs = resumedFrom
+        qualityApplied = false
+        embeddedOff = true
         seq++
         build(req, req.mime, startMs, playWhenReady)
     }
@@ -173,20 +185,15 @@ class CastPlayer(private val context: Context) {
         val item = MediaItem.Builder()
             .setUri(req.url)
             .apply { if (mime != null) setMimeType(mime) }
+            // The website's subtitle files are eTV's own (CastService), not the player's: their
+            // timing can be moved, and any format or text encoding works.
             .setMediaMetadata(MediaMetadata.Builder().setTitle(req.title).build())
-            .setSubtitleConfigurations(
-                req.subtitles.mapIndexed { i, s ->
-                    MediaItem.SubtitleConfiguration.Builder(Uri.parse(s.url))
-                        .setMimeType(s.mime)
-                        .setLabel(s.label)
-                        .setLanguage(s.language)
-                        // The first one sent is the one chosen on the website: show it.
-                        .setSelectionFlags(if (i == 0) C.SELECTION_FLAG_DEFAULT else 0)
-                        .build()
-                },
-            )
             .build()
         p.setMediaItem(item, startMs.coerceAtLeast(0))
+        // Subtitles inside the stream only show when chosen (or marked as the ones to show).
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, embeddedOff)
+            .build()
         p.playWhenReady = playWhenReady
         p.prepare()
         player = p
@@ -299,32 +306,94 @@ class CastPlayer(private val context: Context) {
         return if (type == C.TRACK_TYPE_TEXT) "Subtitles $n" else "Sound $n"
     }
 
+    private fun hasVideo(p: ExoPlayer): Boolean =
+        p.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSupported }
+
     private fun selectedLabel(type: Int): String {
         val p = player ?: return ""
         if (p.trackSelectionParameters.disabledTrackTypes.contains(type)) return ""
         return choices(type).firstOrNull { it.group.isSelected }?.label ?: ""
     }
 
-    /** The next subtitles (and after the last one, none). Returns what's shown now. */
-    fun cycleSubtitles(): String {
-        val p = player ?: return ""
+    // Subtitles inside the stream (HLS and DASH can carry them). eTV's own subtitles (from the
+    // website, the phone, OpenSubtitles) are CastService's; between them, one shows at a time.
+
+    private var embeddedOff = true
+
+    /** The stream's own subtitles: their names, in order. */
+    fun embeddedSubtitles(): List<String> = choices(C.TRACK_TYPE_TEXT).map { it.label }
+
+    /** The stream's subtitles shown now (an index into [embeddedSubtitles]), or -1. */
+    fun embeddedSelected(): Int {
+        val p = player ?: return -1
+        if (p.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) return -1
+        return choices(C.TRACK_TYPE_TEXT).indexOfFirst { it.group.isSelected }
+    }
+
+    /** Shows the stream's subtitles number [index], or none (-1). */
+    fun selectEmbedded(index: Int) {
+        val p = player ?: return
         val list = choices(C.TRACK_TYPE_TEXT)
-        if (list.isEmpty()) return "No subtitles with this video"
-        val params = p.trackSelectionParameters
-        val off = params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
-        val now = if (off) -1 else list.indexOfFirst { it.group.isSelected }
-        val next = now + 1
-        p.trackSelectionParameters = if (next >= list.size) {
-            params.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+        val params = p.trackSelectionParameters.buildUpon()
+        if (index !in list.indices) {
+            embeddedOff = true
+            params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         } else {
-            val g = list[next].group
-            params.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            embeddedOff = false
+            val g = list[index].group
+            params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, (0 until g.length).toList()))
-                .build()
         }
+        p.trackSelectionParameters = params.build()
         changed()
-        return if (next >= list.size) "Subtitles off" else "Subtitles: ${list[next].label}"
+    }
+
+    // ---------------- quality ----------------
+
+    /** The heights the video comes in, highest first (several only for HLS, DASH and Smooth). */
+    fun qualities(): List<Int> {
+        val p = player ?: return emptyList()
+        val heights = sortedSetOf<Int>(compareByDescending { it })
+        for (g in p.currentTracks.groups) {
+            if (g.type != C.TRACK_TYPE_VIDEO) continue
+            for (i in 0 until g.length) {
+                val h = g.getTrackFormat(i).height
+                if (g.isTrackSupported(i) && h > 0) heights += h
+            }
+        }
+        return heights.toList()
+    }
+
+    /** Plays at [height] from now on (0: automatic, as the connection allows). */
+    fun setQuality(height: Int) {
+        preferredHeight = height.coerceAtLeast(0)
+        applyQuality()
+        changed()
+    }
+
+    /** The preference as remembered from before (eTV's settings), without changing what plays. */
+    fun rememberQuality(height: Int) {
+        preferredHeight = height.coerceAtLeast(0)
+    }
+
+    private fun applyQuality() {
+        val p = player ?: return
+        val b = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+        val have = qualities()
+        if (preferredHeight > 0 && have.isNotEmpty()) {
+            // The nearest at or below the choice (or the lowest there is).
+            val target = have.firstOrNull { it <= preferredHeight } ?: have.last()
+            for (g in p.currentTracks.groups) {
+                if (g.type != C.TRACK_TYPE_VIDEO) continue
+                val idx = (0 until g.length).filter { g.isTrackSupported(it) && g.getTrackFormat(it).height == target }
+                if (idx.isNotEmpty()) {
+                    b.setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, idx))
+                    break
+                }
+            }
+        }
+        p.trackSelectionParameters = b.build()
+        qualityApplied = have.isNotEmpty()
     }
 
     /** The next sound track (languages, commentary), when the video has more than one. */
@@ -365,7 +434,10 @@ class CastPlayer(private val context: Context) {
             }
         }
 
-        override fun onTracksChanged(tracks: Tracks) = changed()
+        override fun onTracksChanged(tracks: Tracks) {
+            if (!qualityApplied && preferredHeight > 0 && qualities().isNotEmpty()) applyQuality()
+            changed()
+        }
 
         override fun onCues(cueGroup: CueGroup) {
             val text = cueGroup.cues.mapNotNull { it.text?.takeIf { t -> t.isNotBlank() } }
@@ -492,6 +564,9 @@ class CastPlayer(private val context: Context) {
 
     // ---------------- telling others ----------------
 
+    /** Tells the screen and the media session again (something around the player changed). */
+    fun refresh() = changed()
+
     private fun changed() {
         publish()
         onChange?.invoke()
@@ -537,10 +612,12 @@ class CastPlayer(private val context: Context) {
             videoHeight = videoHeight,
             resumedFromMs = resumedFromMs,
             seq = seq,
-            subtitle = selectedLabel(C.TRACK_TYPE_TEXT),
-            hasSubtitles = choices(C.TRACK_TYPE_TEXT).isNotEmpty(),
             audio = selectedLabel(C.TRACK_TYPE_AUDIO),
             audioChoices = choices(C.TRACK_TYPE_AUDIO).size,
+            qualities = qualities(),
+            quality = preferredHeight,
+            audioOnly = everReady && !hasVideo(p),
+            bitrate = p.videoFormat?.bitrate?.takeIf { it > 0 } ?: 0,
         )
     }
 

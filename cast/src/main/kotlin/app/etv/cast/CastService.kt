@@ -26,6 +26,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.media3.common.MimeTypes
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
@@ -33,6 +34,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -96,12 +98,18 @@ class CastService : Service() {
                 override fun onSeekTo(pos: Long) = player.seekTo(pos)
                 override fun onFastForward() = player.seekBy(SEEK_MS)
                 override fun onRewind() = player.seekBy(-SEEK_MS)
-                // Now playing's previous / next: half a minute back / on.
-                override fun onSkipToNext() = player.seekBy(SKIP_MS)
-                override fun onSkipToPrevious() = player.seekBy(-SKIP_MS)
+                // Now playing's previous / next: the queue's films (or half a minute, without one).
+                override fun onSkipToNext() {
+                    if (!playNext(show = screenVisible)) player.seekBy(SKIP_MS)
+                }
+                override fun onSkipToPrevious() {
+                    if (player.positionMs > 10_000L || !playPrevious(show = screenVisible)) player.seekBy(-SKIP_MS)
+                }
             })
         }
         player.onChange = ::onPlayerChange
+        player.rememberQuality(castPrefs().getInt(KEY_QUALITY, 0))
+        readQueue()
         handler.postDelayed(saver, SAVE_EVERY_MS)
 
         val port = server.start(PORT)
@@ -135,6 +143,8 @@ class CastService : Service() {
 
     override fun onDestroy() {
         savePosition()
+        handler.removeCallbacks(queueSaver)
+        writeQueue()
         player.stop()
         session?.release()
         session = null
@@ -149,30 +159,140 @@ class CastService : Service() {
 
     private fun prefs() = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    // ---------------- playing ----------------
+    // ---------------- playing, and the queue ----------------
 
-    /** A phone sent something to play (main thread). */
+    private val queue = CastQueue()
+    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "eTV-cast-io").apply { isDaemon = true } }
+
+    /** eTV's own subtitles for the film playing (from the page, the phone, OpenSubtitles). */
+    @Volatile private var tracks: List<SubtitleTrack> = emptyList()
+    private var tracksFor = -1L
+
+    /** When the next film starts by itself (elapsedRealtime), or 0; and which film. */
+    @Volatile var advanceAt = 0L
+        private set
+    @Volatile var advanceTitle = ""
+        private set
+    private var handledEndSeq = -1L
+    private var embeddedTriedSeq = -1L
+    private var handledErrorSeq = -1L
+
+    private val advance = Runnable {
+        advanceAt = 0L
+        queue.nextToPlay()?.let { playItem(it, show = screenVisible) }
+    }
+
+    private fun cancelAdvance() {
+        handler.removeCallbacks(advance)
+        advanceAt = 0L
+    }
+
+    private fun scheduleAdvance(next: QueueItem, delayMs: Long) {
+        cancelAdvance()
+        advanceTitle = next.request.title.ifEmpty { next.request.site }
+        advanceAt = SystemClock.elapsedRealtime() + delayMs
+        handler.postDelayed(advance, delayMs)
+    }
+
+    /** The up-next countdown: go now. */
+    fun advanceNow() {
+        if (advanceAt > 0L) {
+            handler.removeCallbacks(advance)
+            advance.run()
+        }
+    }
+
+    private fun castPrefs() =
+        @Suppress("DEPRECATION") getSharedPreferences(CAST_PREFS, Context.MODE_MULTI_PROCESS)
+
+    private fun autoplay() = castPrefs().getBoolean(KEY_AUTOPLAY, true)
+
+    /** A phone sent something to play now: it goes in right after what's playing (main thread). */
     fun startCast(req: CastRequest) {
+        val item = queue.playNow(req)
+        fetchPageSubtitles(item)
+        playItem(item, show = true, startMs = req.startMs)
+    }
+
+    /** A phone added something to the queue (main thread). */
+    fun enqueue(req: CastRequest): Pair<QueueItem, Boolean> {
+        val (item, known) = queue.add(req)
+        if (!known) fetchPageSubtitles(item)
+        when {
+            // Nothing playing: the queue starts again, in its order (this film if it's the only one).
+            !player.hasMedia -> playItem(queue.nextToPlay() ?: item, show = true)
+            // The film playing had failed (its link expired): the new link plays now.
+            known && item.id == queue.currentId && player.snapshot.state == CastPlayer.State.ERROR ->
+                playItem(item, show = true)
+        }
+        saveQueue()
+        return item to known
+    }
+
+    /** Plays [item] from the queue: from where it got to before, with its subtitles. */
+    fun playItem(item: QueueItem, show: Boolean, startMs: Long? = null) {
+        cancelAdvance()
         savePosition()
-        val saved = if (req.startMs == null) resume.get(req.resumeKey) else null
+        queue.start(item)
+        val req = item.request
+        val saved = if (startMs == null) resume.get(req.resumeKey) else null
         // Carrying on: a few seconds early, to find your place again.
-        val start = req.startMs ?: saved?.let { (it - 3_000L).coerceAtLeast(0) } ?: 0L
+        val start = startMs ?: saved?.let { (it - 3_000L).coerceAtLeast(0) } ?: 0L
+        player.rememberQuality(castPrefs().getInt(KEY_QUALITY, 0))
         player.load(req, start, resumedFrom = if (saved != null) start else 0L, playWhenReady = !held)
         if (held) heldPlaying = true
+        loadTracks(item)
         poster = null
         session?.isActive = true
         updateSession()
         loadPoster(req)
-        if (athan) showAfterAthan = true else launchScreen()
+        saveQueue()
+        if (show) {
+            if (athan) showAfterAthan = true else launchScreen()
+        }
     }
 
-    /** Ends what's playing, remembering where it got to. */
+    /** ⏭: the next film in the queue (false if there's none). */
+    fun playNext(show: Boolean): Boolean {
+        val n = queue.next() ?: return false
+        playItem(n, show)
+        return true
+    }
+
+    /** ⏮: the film before (false if there's none). */
+    fun playPrevious(show: Boolean): Boolean {
+        val p = queue.previous() ?: return false
+        playItem(p, show)
+        return true
+    }
+
+    val hasNext: Boolean get() = queue.next() != null
+    val hasPrevious: Boolean get() = queue.previous() != null
+
+    /** The queue, for the screen's list (main thread). */
+    fun queueItems(): List<QueueItem> = queue.items.toList()
+    val currentItemId: Long get() = queue.currentId
+
+    /** Try the film again after an error (OK on the error screen). */
+    fun retry() {
+        cancelAdvance()
+        handledErrorSeq = -1L
+        queue.current?.let { if (it.state == QueueItem.State.FAILED) queue.start(it) }
+        player.seekTo(player.positionMs)
+    }
+
+    /** Ends what's playing, remembering where it got to. The queue stays. */
     fun stopCast() {
+        cancelAdvance()
         savePosition()
+        queue.stopped()
         player.stop()
+        tracks = emptyList()
+        tracksFor = -1L
         session?.isActive = false
         updateSession()
         updateNotification()
+        saveQueue()
     }
 
     private fun savePosition() {
@@ -195,14 +315,42 @@ class CastService : Service() {
             lastSaveAt = now
             savePosition()
         }
-        if (s.state == CastPlayer.State.PAUSED || s.state == CastPlayer.State.ERROR) savePosition()
-        if (s.state == CastPlayer.State.ENDED) {
+        if (s.state == CastPlayer.State.PAUSED) savePosition()
+        // The stream's own subtitles, once the stream says which it has.
+        val choice = queue.current?.subtitleChoice
+        if (choice != null && choice.startsWith("emb:")) {
+            val n = choice.removePrefix("emb:").toIntOrNull() ?: -1
+            // Once per film (if the stream won't show them, don't keep asking).
+            if (n >= 0 && embeddedTriedSeq != s.seq && player.embeddedSelected() != n && player.embeddedSubtitles().size > n) {
+                embeddedTriedSeq = s.seq
+                player.selectEmbedded(n)
+            }
+        }
+        if (s.state == CastPlayer.State.ENDED && s.seq != handledEndSeq) {
+            handledEndSeq = s.seq
             player.request?.let { resume.clear(it.resumeKey) }
-            // Finished with nobody watching the screen: tidy up after a moment.
-            val seq = s.seq
-            handler.postDelayed({
-                if (player.snapshot.seq == seq && player.snapshot.state == CastPlayer.State.ENDED && !screenVisible) stopCast()
-            }, 10_000L)
+            queue.finished()
+            saveQueue()
+            val next = queue.nextToPlay()
+            if (next != null && autoplay()) {
+                // A few seconds to see what's next (and press OK, or Back to stop).
+                scheduleAdvance(next, if (screenVisible) UP_NEXT_MS else 1_500L)
+            } else {
+                // Finished with nobody watching the screen: tidy up after a moment.
+                val seq = s.seq
+                handler.postDelayed({
+                    if (player.snapshot.seq == seq && player.snapshot.state == CastPlayer.State.ENDED && !screenVisible) stopCast()
+                }, 10_000L)
+            }
+        }
+        if (s.state == CastPlayer.State.ERROR && s.seq != handledErrorSeq) {
+            handledErrorSeq = s.seq
+            savePosition()
+            queue.failed(s.error ?: "")
+            saveQueue()
+            // A dead link doesn't stop the evening: on to the next film.
+            val next = queue.nextToPlay()
+            if (next != null && autoplay()) scheduleAdvance(next, SKIP_FAILED_MS)
         }
         updateSession()
     }
@@ -212,6 +360,296 @@ class CastService : Service() {
             if (player.snapshot.state == CastPlayer.State.PLAYING) savePosition()
             handler.postDelayed(this, SAVE_EVERY_MS)
         }
+    }
+
+    // ---------------- quality ----------------
+
+    /** Plays at [height] (0: automatic), for this film and the next ones. */
+    fun setQuality(height: Int) {
+        player.setQuality(height)
+        castPrefs().edit().putInt(KEY_QUALITY, height.coerceAtLeast(0)).apply()
+    }
+
+    /** Green on the remote: automatic → the highest → ... → the lowest → automatic. */
+    fun cycleQuality(): String {
+        val q = player.snapshot.qualities
+        if (q.size < 2) return if (q.isEmpty()) "This video comes in one quality" else "This video only comes in ${q[0]}p"
+        val now = player.preferredHeight
+        val i = q.indexOf(now)
+        val next = when {
+            now == 0 -> q.first()
+            i < 0 || i + 1 >= q.size -> 0
+            else -> q[i + 1]
+        }
+        setQuality(next)
+        return if (next == 0) "Quality: automatic" else "Quality: ${next}p"
+    }
+
+    // ---------------- subtitles ----------------
+
+    data class SubOption(val id: String, val label: String, val language: String?, val source: String)
+
+    private fun loadTracks(item: QueueItem) {
+        tracks = emptyList()
+        tracksFor = item.id
+        val subs = item.subtitles.toList()
+        applySubtitleChoice(item)
+        if (subs.isEmpty()) return
+        io.execute {
+            val loaded = subs.mapNotNull { s ->
+                try {
+                    SubtitleTrack(s.id, s.label, s.language, s.source, SubtitleParser.parse(File(s.file).readText(), s.type.ifEmpty { null }))
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            handler.post {
+                if (tracksFor == item.id) {
+                    tracks = loaded
+                    player.refresh()
+                }
+            }
+        }
+    }
+
+    private fun applySubtitleChoice(item: QueueItem) {
+        val c = item.subtitleChoice
+        player.selectEmbedded(if (c != null && c.startsWith("emb:")) c.removePrefix("emb:").toIntOrNull() ?: -1 else -1)
+    }
+
+    /** What's chosen now: a subtitle's id, "emb:N" (the stream's own), or "off". */
+    fun subtitleChoiceId(): String {
+        val item = queue.current ?: return QueueItem.OFF
+        val c = item.subtitleChoice
+        return when {
+            c == null -> if (tracksFor == item.id) tracks.firstOrNull()?.id ?: QueueItem.OFF else QueueItem.OFF
+            else -> c
+        }
+    }
+
+    private fun currentTrack(): SubtitleTrack? {
+        val item = queue.current ?: return null
+        if (tracksFor != item.id) return null
+        val c = subtitleChoiceId()
+        if (c == QueueItem.OFF || c.startsWith("emb:")) return null
+        return tracks.firstOrNull { it.id == c }
+    }
+
+    /** eTV's own subtitles at this moment of the film ("" for none). For the screen. */
+    fun subtitleText(positionMs: Long): String {
+        val t = currentTrack() ?: return ""
+        return t.textAt(positionMs - subtitleDelayMs)
+    }
+
+    /** The stream's own subtitles are the ones shown (the player draws those). */
+    fun streamSubtitlesShown(): Boolean = subtitleChoiceId().startsWith("emb:")
+
+    fun subtitleOptions(): List<SubOption> {
+        val ext = if (tracksFor == queue.current?.id) tracks.map { SubOption(it.id, it.label, it.language, it.source) } else emptyList()
+        val emb = player.embeddedSubtitles().mapIndexed { i, l -> SubOption("emb:$i", l, null, "stream") }
+        return ext + emb
+    }
+
+    fun subtitleLabel(): String = subtitleOptions().firstOrNull { it.id == subtitleChoiceId() }?.label ?: ""
+
+    fun selectSubtitle(id: String) {
+        val item = queue.current ?: return
+        item.subtitleChoice = id
+        applySubtitleChoice(item)
+        player.refresh()
+        saveQueue()
+    }
+
+    /** Yellow: the next subtitles, and after the last, none. Returns what to say. */
+    fun cycleSubtitles(): String {
+        val opts = subtitleOptions()
+        if (opts.isEmpty()) return "No subtitles yet: add some from Castify on your phone"
+        val i = opts.indexOfFirst { it.id == subtitleChoiceId() }
+        val next = opts.getOrNull(i + 1)
+        selectSubtitle(next?.id ?: QueueItem.OFF)
+        return next?.let { "Subtitles: ${it.label}" } ?: "Subtitles off"
+    }
+
+    /** How much later (+) or earlier (−) the subtitles show than their file says. */
+    val subtitleDelayMs: Long get() = queue.current?.subtitleDelayMs ?: 0L
+
+    /** Moves the subtitles later (+) or earlier (−). Returns the new delay. */
+    fun moveSubtitles(deltaMs: Long): Long {
+        val item = queue.current ?: return 0L
+        item.subtitleDelayMs = if (deltaMs == 0L) 0L else (item.subtitleDelayMs + deltaMs).coerceIn(-600_000L, 600_000L)
+        saveQueue()
+        return item.subtitleDelayMs
+    }
+
+    private fun subsDir() = File(filesDir, "cast-subs").apply { mkdirs() }
+    private var subCounter = 0
+
+    /** Keeps subtitle [bytes] as a file (UTF-8), if they really are subtitles. Any thread. */
+    private fun saveSub(bytes: ByteArray, label: String, lang: String?, type: String?, source: String): SavedSub? {
+        val text = SubtitleParser.decode(bytes, lang)
+        if (SubtitleParser.parse(text, type).isEmpty()) return null
+        val id = "s" + System.currentTimeMillis().toString(36) + (synchronized(this) { ++subCounter })
+        val f = File(subsDir(), "$id.txt")
+        f.writeText(text, Charsets.UTF_8)
+        return SavedSub(id, f.absolutePath, label, lang, source, type ?: "")
+    }
+
+    private fun typeFromMime(mime: String): String? = when (mime) {
+        MimeTypes.TEXT_VTT -> "vtt"
+        MimeTypes.APPLICATION_SUBRIP -> "srt"
+        MimeTypes.TEXT_SSA -> "ass"
+        else -> null
+    }
+
+    /** The website's subtitles: kept on the TV now (their links may not last until the film plays). */
+    private fun fetchPageSubtitles(item: QueueItem) {
+        val req = item.request
+        if (req.subtitles.isEmpty() || item.subtitles.any { it.source == "page" }) return
+        io.execute {
+            val saved = req.subtitles.take(12).mapNotNull { s ->
+                try {
+                    saveSub(download(s.url, req), s.label, s.language, typeFromMime(s.mime) ?: SubtitleParser.typeOf(s.url), "page")
+                } catch (e: Exception) {
+                    Log.i(TAG, "subtitles ${s.url}: $e")
+                    null
+                }
+            }
+            if (saved.isEmpty()) return@execute
+            handler.post {
+                item.subtitles.addAll(0, saved)
+                if (queue.currentId == item.id) loadTracks(item)
+                saveQueue()
+            }
+        }
+    }
+
+    /** Subtitles from the phone: a file it sends, or a link (OpenSubtitles). Worker thread. */
+    private fun addSubtitles(o: JSONObject): SavedSub {
+        val item = onMain { queue.current?.takeIf { player.hasMedia } }
+            ?: throw IllegalArgumentException("Nothing is playing on the TV yet: send the film first.")
+        val name = o.optString("name")
+        val url = o.optString("url")
+        val label = o.optString("label").ifBlank { name.substringBeforeLast('.').ifBlank { "Subtitles" } }
+        val lang = o.optString("lang").ifBlank { null }
+        val type = o.optString("type").ifBlank { null } ?: SubtitleParser.typeOf(name) ?: SubtitleParser.typeOf(url)
+        val bytes = when {
+            o.optString("base64").isNotEmpty() -> android.util.Base64.decode(o.getString("base64"), android.util.Base64.DEFAULT)
+            o.has("content") -> o.getString("content").toByteArray(Charsets.UTF_8)
+            url.startsWith("http") -> download(url, if (o.optBoolean("withHeaders")) item.request else null)
+            else -> throw IllegalArgumentException("Send the subtitles as \"url\", \"content\" or \"base64\".")
+        }
+        val saved = saveSub(bytes, label, lang, type, o.optString("source").ifBlank { "added" })
+            ?: throw IllegalArgumentException("The TV couldn't find any subtitles in that file (it reads SRT, VTT and ASS).")
+        onMain {
+            item.subtitles += saved
+            item.subtitleChoice = saved.id
+            item.subtitleDelayMs = 0L
+            if (queue.currentId == item.id) loadTracks(item)
+            saveQueue()
+        }
+        return saved
+    }
+
+    private fun download(url: String, req: CastRequest?): ByteArray {
+        val c = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", req?.userAgent ?: CastPlayer.DEFAULT_UA)
+            req?.headers?.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        try {
+            val code = c.responseCode
+            if (code !in 200..299) throw IllegalArgumentException("The subtitles' server answered $code")
+            return c.inputStream.use { readUpTo(it, 10 * 1024 * 1024) }
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    // ---------------- keeping the queue ----------------
+
+    private val queueSaver = Runnable { writeQueue() }
+
+    private fun saveQueue() {
+        handler.removeCallbacks(queueSaver)
+        handler.postDelayed(queueSaver, 400L)
+    }
+
+    private fun subJson(s: SavedSub) = JSONObject()
+        .put("id", s.id).put("file", s.file).put("label", s.label).put("lang", s.language ?: "")
+        .put("source", s.source).put("type", s.type)
+
+    private fun writeQueue() {
+        val arr = JSONArray()
+        for (it in queue.items) {
+            arr.put(JSONObject()
+                .put("id", it.id)
+                .put("request", it.request.toJson())
+                .put("state", it.state.name)
+                .put("error", it.error ?: "")
+                .put("delay", it.subtitleDelayMs)
+                .put("choice", it.subtitleChoice ?: "")
+                .put("subs", JSONArray().apply { it.subtitles.forEach { s -> put(subJson(s)) } }))
+        }
+        val o = JSONObject().put("current", queue.currentId).put("next", queue.nextId).put("items", arr)
+        getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE).edit().putString("queue", o.toString()).apply()
+        // Subtitle files no film in the queue uses any more.
+        val keep = queue.items.flatMap { it.subtitles.map { s -> s.file } }.toSet()
+        io.execute {
+            subsDir().listFiles()?.forEach { f ->
+                if (f.absolutePath !in keep && System.currentTimeMillis() - f.lastModified() > 60_000L) f.delete()
+            }
+        }
+    }
+
+    private fun readQueue() {
+        val text = getSharedPreferences(QUEUE_PREFS, Context.MODE_PRIVATE).getString("queue", null) ?: return
+        try {
+            val o = JSONObject(text)
+            val arr = o.getJSONArray("items")
+            val items = ArrayList<QueueItem>()
+            for (i in 0 until arr.length()) {
+                val j = arr.getJSONObject(i)
+                val item = QueueItem(j.getLong("id"), CastRequest.parse(j.getJSONObject("request")))
+                // Nothing plays after a restart: what was playing waits to be played again.
+                item.state = QueueItem.State.valueOf(j.optString("state", "WAITING")).let {
+                    if (it == QueueItem.State.PLAYING) QueueItem.State.WAITING else it
+                }
+                item.error = j.optString("error").ifEmpty { null }
+                item.subtitleDelayMs = j.optLong("delay")
+                item.subtitleChoice = j.optString("choice").ifEmpty { null }
+                val subs = j.optJSONArray("subs") ?: JSONArray()
+                for (k in 0 until subs.length()) {
+                    val s = subs.getJSONObject(k)
+                    if (!File(s.getString("file")).exists()) continue
+                    item.subtitles += SavedSub(
+                        s.getString("id"), s.getString("file"), s.optString("label"),
+                        s.optString("lang").ifEmpty { null }, s.optString("source"), s.optString("type"),
+                    )
+                }
+                items += item
+            }
+            queue.restore(items, o.optLong("current", -1L), o.optLong("next", 1L))
+        } catch (e: Exception) {
+            Log.w(TAG, "queue", e)
+        }
+    }
+
+    /** The queue, for the phone. */
+    private fun queueJson(): JSONObject {
+        val arr = JSONArray()
+        for (it in queue.items) {
+            arr.put(JSONObject()
+                .put("id", it.id)
+                .put("title", it.request.title.ifEmpty { it.request.site })
+                .put("site", it.request.site)
+                .put("page", it.request.page ?: "")
+                .put("state", it.state.name.lowercase(Locale.ROOT))
+                .put("current", it.id == queue.currentId)
+                .apply { it.error?.let { e -> put("error", e) } })
+        }
+        return JSONObject().put("ok", true).put("current", queue.currentId).put("items", arr)
     }
 
     // ---------------- the athan ----------------
@@ -368,6 +806,50 @@ class CastService : Service() {
                 onMain { stopCast() }
                 ok(status())
             }
+            // The queue: GET it; POST a film to add it at the end (it plays at once if nothing does).
+            "/queue" -> {
+                if (r.method == "POST") {
+                    val req = sniff(CastRequest.parse(r.body))
+                    val added = onMain { enqueue(req) }
+                    ok(onMain { queueJson() }!!.put("added", added?.first?.id ?: -1).put("known", added?.second == true))
+                } else {
+                    ok(onMain { queueJson() }!!)
+                }
+            }
+            "/queue/play", "/queue/remove", "/queue/move", "/queue/clear", "/queue/next", "/queue/previous" -> {
+                val o = JSONObject(r.body.ifBlank { "{}" })
+                val id = o.optLong("id", -1L)
+                onMain {
+                    when (r.path) {
+                        "/queue/play" -> queue.find(id)?.let { playItem(it, show = true) }
+                            ?: throw IllegalArgumentException("That film isn't in the queue any more.")
+                        "/queue/remove" -> {
+                            if (queue.remove(id)) {
+                                // It was playing: on to the next one, if there is one.
+                                if (!playNext(show = true)) stopCast()
+                            }
+                            saveQueue()
+                        }
+                        "/queue/move" -> {
+                            queue.move(id, o.optInt("to", 0))
+                            saveQueue()
+                        }
+                        "/queue/clear" -> {
+                            queue.clear()
+                            saveQueue()
+                        }
+                        "/queue/next" -> playNext(show = true)
+                        "/queue/previous" -> playPrevious(show = true)
+                    }
+                }
+                ok(onMain { queueJson() }!!)
+            }
+            // Subtitles for the film playing: a file from the phone, or a link (OpenSubtitles).
+            "/subtitles" -> {
+                if (r.method != "POST") return CastServer.Response(405, CastServer.error("POST the subtitles"))
+                val saved = addSubtitles(JSONObject(r.body))
+                ok(status().put("added", saved.id))
+            }
             else -> CastServer.Response(404, CastServer.error("Not here. Try POST /cast"))
         }
     }
@@ -382,14 +864,27 @@ class CastService : Service() {
             "seek" -> { player.seekTo((value * 1000).toLong()); null }
             "seekby", "skip" -> { player.seekBy((value * 1000).toLong()); null }
             "stop" -> { stopCast(); null }
-            "subtitles" -> player.cycleSubtitles()
+            "next" -> if (playNext(show = true)) null else "Nothing after this in the queue"
+            "previous" -> if (playPrevious(show = true)) null else "Nothing before this in the queue"
+            // value: a height (720), or 0 for automatic.
+            "quality" -> { setQuality(value.toInt()); if (value.toInt() == 0) "Quality: automatic" else "Quality: ${value.toInt()}p" }
+            "subtitles" -> cycleSubtitles()
+            // "id": one of status's subtitles, or "off".
+            "subtitle" -> { selectSubtitle(o.optString("id").ifBlank { QueueItem.OFF }); null }
+            // value: seconds later (+) or earlier (−), added to what it was; 0 puts it back.
+            "subtitledelay" -> { val d = moveSubtitles((value * 1000).toLong()); "Subtitle timing: ${"%+.1f".format(d / 1000.0)} s" }
             "audio" -> player.cycleAudio()
             "show" -> { if (player.hasMedia) launchScreen(); null }
-            else -> throw IllegalArgumentException("Unknown action. Use play, pause, toggle, seek, seekBy, stop, subtitles, audio")
+            else -> throw IllegalArgumentException(
+                "Unknown action. Use play, pause, toggle, seek, seekBy, stop, next, previous, quality, subtitles, subtitle, subtitleDelay, audio",
+            )
         }
     }
 
-    private fun status(): JSONObject {
+    /** What's playing, for the phone (any thread: reads the main thread's state, like the screen). */
+    private fun status(): JSONObject = onMain { statusNow() }!!
+
+    private fun statusNow(): JSONObject {
         val s = player.snapshot
         return JSONObject()
             .put("ok", true)
@@ -399,11 +894,24 @@ class CastService : Service() {
             .put("position", s.positionMs / 1000.0)
             .put("duration", s.durationMs / 1000.0)
             .put("live", s.live)
-            .put("subtitle", s.subtitle)
+            .put("quality", s.quality)
+            .put("qualities", JSONArray(s.qualities))
+            .put("height", s.videoHeight)
+            .put("audioOnly", s.audioOnly)
+            .put("subtitle", subtitleChoiceId())
+            .put("subtitleLabel", subtitleLabel())
+            .put("subtitleDelay", subtitleDelayMs / 1000.0)
+            .put("subtitles", JSONArray().apply {
+                subtitleOptions().forEach { put(JSONObject().put("id", it.id).put("label", it.label).put("lang", it.language ?: "").put("source", it.source)) }
+            })
+            .put("queue", JSONObject()
+                .put("count", queue.items.size)
+                .put("upNext", queue.upNext.size)
+                .put("next", queue.next()?.request?.title ?: ""))
             .apply {
                 if (s.error != null) put("error", s.error)
                 if (s.expired) put("expired", true)
-                if (s.videoHeight > 0) put("quality", "${s.videoHeight}p")
+                if (advanceAt > 0L) put("advance", JSONObject().put("title", advanceTitle).put("in", ((advanceAt - SystemClock.elapsedRealtime()) / 1000.0).coerceAtLeast(0.0)))
             }
     }
 
@@ -638,6 +1146,15 @@ class CastService : Service() {
 
         const val STATUS_FILE = "cast-status"
         const val PREFS = "cast-service"
+        private const val QUEUE_PREFS = "cast-queue"
+        /** eTV's Cast settings (shared with Customise): the quality and "play the next film". */
+        const val CAST_PREFS = "cast"
+        const val KEY_QUALITY = "quality"
+        const val KEY_AUTOPLAY = "autoplay"
+        /** "Up next" shows this long before the next film starts (when the screen is on). */
+        const val UP_NEXT_MS = 6_000L
+        /** A film that won't play: this long before the next one. */
+        const val SKIP_FAILED_MS = 10_000L
         private const val KEY_NAME = "name"
 
         private const val CHANNEL_ID = "etv_cast"

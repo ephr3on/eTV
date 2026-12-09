@@ -40,10 +40,13 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     // The media session: the remote's media keys, Now playing on the home screen, the athan's pause.
     implementation("androidx.media:media:1.7.0")
-    // The player: HLS (.m3u8), DASH (.mpd) and plain files (.mp4, .webm, .mkv), with subtitles.
+    // The player: HLS (.m3u8), DASH (.mpd), Smooth Streaming (.ism), RTSP, and plain files (.mp4,
+    // .webm, .mkv, .ts, .flv, and sound: .mp3, .aac, .m4a, .ogg, .flac, .wav).
     implementation("androidx.media3:media3-exoplayer:1.3.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.3.1")
     implementation("androidx.media3:media3-exoplayer-dash:1.3.1")
+    implementation("androidx.media3:media3-exoplayer-smoothstreaming:1.3.1")
+    implementation("androidx.media3:media3-exoplayer-rtsp:1.3.1")
 
     testImplementation("junit:junit:4.13.2")
 }

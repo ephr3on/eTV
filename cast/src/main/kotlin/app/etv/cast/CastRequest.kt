@@ -21,7 +21,8 @@ data class CastSubtitle(
  * ```
  * {
  *   "url": "https://cdn.example/movie/master.m3u8",     (required)
- *   "type": "hls" | "dash" | "mp4" | "webm" | "mkv",     (optional; guessed otherwise)
+ *   "type": "hls" | "dash" | "smooth" | "mp4" | "webm" | "mkv" | "ts" | "flv" | "mp3" | "aac" | ...
+ *                                                        (optional; guessed otherwise)
  *   "title": "The film's name",
  *   "page": "https://site.example/watch/the-film",       (the page it came from: for "carry on")
  *   "headers": { "Referer": "...", "Origin": "...", "User-Agent": "...", "Cookie": "..." },
@@ -59,6 +60,27 @@ data class CastRequest(
             ""
         }
 
+    /** The film as JSON (the queue keeps it this way, so it survives the TV being switched off). */
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("url", url)
+        mime?.let { put("mime", it) }
+        put("title", title)
+        page?.let { put("page", it) }
+        put("headers", JSONObject().apply {
+            headers.forEach { (k, v) -> put(k, v) }
+            userAgent?.let { put("User-Agent", it) }
+        })
+        put("subtitles", JSONArray().apply {
+            subtitles.forEach { s ->
+                put(JSONObject().put("url", s.url).put("label", s.label).put("lang", s.language ?: "").put("mime", s.mime))
+            }
+        })
+        poster?.let { put("poster", it) }
+    }
+
+    /** Audio only (a radio stream, a song): the TV shows a calm screen instead of black. */
+    val audioOnly: Boolean get() = mime?.startsWith("audio/") == true
+
     companion object {
         /** Headers the player sets itself, or that would break things if copied. */
         private val SKIP = setOf(
@@ -71,7 +93,7 @@ data class CastRequest(
 
         fun parse(o: JSONObject): CastRequest {
             val url = o.optString("url").trim()
-            require(url.startsWith("http://") || url.startsWith("https://")) {
+            require(url.startsWith("http://") || url.startsWith("https://") || url.startsWith("rtsp://")) {
                 if (url.startsWith("blob:")) {
                     "That's a blob: link, which only works inside the web page. Send the .m3u8 or .mp4 link instead."
                 } else {
@@ -104,7 +126,7 @@ data class CastRequest(
                     val label = s.optString("label").trim().ifEmpty {
                         lang?.let { Locale(it).getDisplayLanguage(Locale.ENGLISH).ifEmpty { it } } ?: "Subtitles ${i + 1}"
                     }
-                    subs += CastSubtitle(su, label, lang, subtitleMime(s.optString("type"), su))
+                    subs += CastSubtitle(su, label, lang, s.optString("mime").ifBlank { subtitleMime(s.optString("type"), su) })
                 }
             }
 
@@ -116,7 +138,8 @@ data class CastRequest(
 
             return CastRequest(
                 url = url,
-                mime = videoMime(o.optString("type"), url),
+                // "mime" is how the TV saves a film in its queue; "type" is what a phone sends.
+                mime = o.optString("mime").takeIf { it.isNotBlank() } ?: videoMime(o.optString("type"), url),
                 title = o.optString("title").trim().take(200),
                 page = o.optString("page").trim().takeIf { it.startsWith("http") },
                 headers = headers,
@@ -148,14 +171,34 @@ data class CastRequest(
                 "mp4", "video/mp4", "m4v" -> return MimeTypes.VIDEO_MP4
                 "webm", "video/webm" -> return MimeTypes.VIDEO_WEBM
                 "mkv", "video/x-matroska" -> return MimeTypes.VIDEO_MATROSKA
+                "smooth", "ss", "ism", "mss", "application/vnd.ms-sstr+xml" -> return MimeTypes.APPLICATION_SS
+                "rtsp" -> return MimeTypes.APPLICATION_RTSP
+                "ts", "mpegts", "video/mp2t" -> return MimeTypes.VIDEO_MP2T
+                "flv", "video/x-flv" -> return MimeTypes.VIDEO_FLV
+                "mp3", "audio/mpeg" -> return MimeTypes.AUDIO_MPEG
+                "aac", "audio/aac" -> return MimeTypes.AUDIO_AAC
+                "m4a", "audio/mp4" -> return MimeTypes.AUDIO_MP4
+                "ogg", "oga", "opus", "audio/ogg" -> return MimeTypes.AUDIO_OGG
+                "flac", "audio/flac" -> return MimeTypes.AUDIO_FLAC
+                "wav", "audio/wav" -> return MimeTypes.AUDIO_WAV
             }
+            if (url.startsWith("rtsp://")) return MimeTypes.APPLICATION_RTSP
             val p = path(url)
             return when {
                 p.endsWith(".m3u8") || p.endsWith(".m3u") -> MimeTypes.APPLICATION_M3U8
                 p.endsWith(".mpd") -> MimeTypes.APPLICATION_MPD
+                p.contains(".ism/manifest") || p.contains(".isml/manifest") || p.endsWith(".ism") -> MimeTypes.APPLICATION_SS
                 p.endsWith(".mp4") || p.endsWith(".m4v") || p.endsWith(".mov") -> MimeTypes.VIDEO_MP4
                 p.endsWith(".webm") -> MimeTypes.VIDEO_WEBM
                 p.endsWith(".mkv") -> MimeTypes.VIDEO_MATROSKA
+                p.endsWith(".ts") || p.endsWith(".m2ts") -> MimeTypes.VIDEO_MP2T
+                p.endsWith(".flv") -> MimeTypes.VIDEO_FLV
+                p.endsWith(".mp3") -> MimeTypes.AUDIO_MPEG
+                p.endsWith(".aac") -> MimeTypes.AUDIO_AAC
+                p.endsWith(".m4a") -> MimeTypes.AUDIO_MP4
+                p.endsWith(".ogg") || p.endsWith(".oga") || p.endsWith(".opus") -> MimeTypes.AUDIO_OGG
+                p.endsWith(".flac") -> MimeTypes.AUDIO_FLAC
+                p.endsWith(".wav") -> MimeTypes.AUDIO_WAV
                 else -> null
             }
         }
