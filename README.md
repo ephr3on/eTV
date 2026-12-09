@@ -183,21 +183,40 @@ The phone sends the video's link together with the headers the website's own pla
 the browser's name, cookies), so the video's server answers the TV like it answers the website. Subtitle
 files the website uses (WebVTT, SubRip, ASS) come along too.
 
-| On the Cast screen | What it does |
+The Cast screen is WanaSi's player in eTV's colours: the film, and when you ask for them, the controls over
+it — Back and the title at the top (the **Queue** at the end), ⏮ −10 ⏯ +10 ⏭ in the middle, and at the
+bottom **Subtitles**, **Sound**, **Quality**, the **Sleep timer** and the **speed** over the progress bar. A
+white ring shows where the remote is; the highlight colour shows progress and what's switched on. Subtitles,
+Sound, Quality and the Queue have a coloured dot: the remote's key that opens them straight away. Each opens
+eTV's side panel, like Customise's.
+
+| Just the film | What it does |
 |---|---|
-| OK, Play / Pause | Pause / play (after an error: try again; at "Up next": play it now) |
-| Left / Right, ◀◀ / ▶▶ | 10 seconds back / on; hold for 30 seconds, then 1 minute steps. It jumps once you let go |
+| OK, Play / Pause | Pause / play, and shows the controls |
+| Left / Right, ◀◀ / ▶▶ | Skips at once: only the bar shows, with a bubble saying where it lands. 10 seconds, then 30, 1 minute, 2 minutes the longer you go; it jumps a moment after the last press (OK: now) |
+| Up / Down, Info | Shows the controls |
 | P+ / P− (Page up / down) | 5 minutes on / back |
 | ⏭ / ⏮ | The next / previous film in the queue (without a queue: half a minute) |
 | 1 – 9 | 10 % – 90 % of the way through; **0** starts from the beginning |
-| Up / Down / Info | Shows the bar (time, quality, subtitles, what's next) |
-| Green | Quality: automatic, or one of the video's qualities (it carries over to the next films) |
-| Yellow, Subtitles | The subtitles list: Off, the film's subtitles, their **timing** (Left / Right on that line), and subtitles **found online** (OK downloads one and shows it) |
-| Red | The queue: Up / Down, OK plays a film, Back closes |
-| Blue, Audio | The next sound track, when there are several |
-| Back | Hides the bar, then ends the film |
-| Stop | Ends the film |
+| Yellow, Subtitles | **Subtitles**: Off, the film's subtitles, their timing (Left / Right on that line), and subtitles **found online** (OK downloads one and shows it) |
+| Green | **Quality**: automatic, or one of the video's qualities (it carries over to the next films) |
+| Blue, Audio | **Sound**: the video's sound tracks, when there are several |
+| Red | **Queue**: OK plays a film; "Play the queue" on or off |
+| Back | Leaves the film (where you got to is remembered) |
 | Home | Leaves it playing: it's in **Now playing** on the home screen |
+
+| With the controls up | What it does |
+|---|---|
+| (they open on the progress bar) | Left / Right skip, OK pauses / plays (or jumps now) |
+| Up / Down | The buttons over the bar, then ⏮ −10 ⏯ +10 ⏭, then Back and the Queue |
+| Left / Right, OK | Move along a row; OK presses |
+| Back | Hides the controls |
+
+They go away by themselves after 5 seconds of playing (paused, they stay). A film that won't play says why,
+with **Try again**, **Next film** and **Close**; at the end of a film in the queue, **Up next** counts down
+(**Play now** or **Cancel**). The **sleep timer** (at the end of this film, or in 15 minutes to 2 hours)
+pauses the film and lets the TV go to sleep; in its last minute OK gives 15 more. Paused, the TV's own
+screen saver may come on.
 
 - **Carrying on.** A film you stop part-way carries on from there the next time you send it (from the same
   page), a few seconds early so you find your place. **0** starts it from the beginning instead.
@@ -390,7 +409,8 @@ app/src/main/java/app/etv/launcher/
   AirPlayActivity.kt    the AirPlay screen: a mirrored screen, a video and its bar, music, the code
   AirPlaySettings.kt    Customise → AirPlay
   Cast.kt               eTV Cast on eTV's side: starting it, the athan, its status
-  CastActivity.kt       the Cast screen: the film, its bar, subtitles, the remote
+  CastActivity.kt       the Cast screen: WanaSi's player (controls, pickers, skip bar, error / up-next cards)
+  PlayerViews.kt        its controls: round icons, buttons, the progress bar with the skip bubble
   CastSettings.kt       Customise → Cast
 fakeplayer/                  a stand-in film app, only for the athan rehearsal on an emulator
 scripts/athan-e2e.sh         that rehearsal (.github/workflows/e2e.yml, for branches e2e*)

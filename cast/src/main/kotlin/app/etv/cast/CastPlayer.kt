@@ -135,6 +135,7 @@ class CastPlayer(private val context: Context) {
         resumedFromMs = resumedFrom
         qualityApplied = false
         embeddedOff = true
+        speed = 1f
         seq++
         build(req, req.mime, startMs, playWhenReady)
     }
@@ -399,6 +400,32 @@ class CastPlayer(private val context: Context) {
         qualityApplied = have.isNotEmpty()
     }
 
+    /** The video's sound tracks (languages, commentary): their names, in order. */
+    fun audioTracks(): List<String> = choices(C.TRACK_TYPE_AUDIO).map { it.label }
+
+    /** The sound track playing (an index into [audioTracks]), or -1. */
+    fun audioSelected(): Int = choices(C.TRACK_TYPE_AUDIO).indexOfFirst { it.group.isSelected }
+
+    /** Plays sound track number [index]. */
+    fun selectAudio(index: Int) {
+        val p = player ?: return
+        val pick = choices(C.TRACK_TYPE_AUDIO).getOrNull(index) ?: return
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(pick.group.mediaTrackGroup, (0 until pick.group.length).toList()))
+            .build()
+        changed()
+    }
+
+    /** How fast it plays (1: normal). Each new film starts at normal speed. */
+    var speed = 1f
+        private set
+
+    fun setSpeed(value: Float) {
+        speed = value.coerceIn(0.25f, 3f)
+        player?.setPlaybackSpeed(speed)
+        changed()
+    }
+
     /** The next sound track (languages, commentary), when the video has more than one. */
     fun cycleAudio(): String {
         val p = player ?: return ""
@@ -468,8 +495,7 @@ class CastPlayer(private val context: Context) {
                 }
                 // The link isn't valid any more (or never was for the TV).
                 status != null && status in EXPIRED -> fail(
-                    "The video's server said no ($status). The link has probably expired: send it " +
-                        "again from your phone and it carries on from here.",
+                    "The link has expired. Send it again from your phone: it carries on from here.",
                     expired = true,
                 )
                 // We guessed it was a plain file and it wasn't: try it as a stream instead.
@@ -524,17 +550,17 @@ class CastPlayer(private val context: Context) {
 
     private fun describe(e: PlaybackException, status: Int?): String = when (e.errorCode) {
         PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
-            "The video's server answered with an error${status?.let { " ($it)" } ?: ""}. Try another server on the website."
+            "The video's server refused${status?.let { " ($it)" } ?: ""}. Try another server on the website."
         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
-            "The TV couldn't reach the video's server. Check the TV's internet, then press OK to try again."
+            "The video's server can't be reached. Check the TV's internet."
         PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED ->
             "This link isn't allowed on the TV (plain http)."
         PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
         PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
         PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
         PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
-            "That link isn't a video the TV can read (it may be an ad or a web page). Try another video or server."
+            "That link isn't a video (maybe an ad). Try another server."
         PlaybackException.ERROR_CODE_DRM_UNSPECIFIED,
         PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED,
         PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED,
@@ -544,13 +570,13 @@ class CastPlayer(private val context: Context) {
         PlaybackException.ERROR_CODE_DRM_SYSTEM_ERROR,
         PlaybackException.ERROR_CODE_DRM_DEVICE_REVOKED,
         PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED ->
-            "This video is copy-protected (DRM), so only the website's own app can play it."
+            "This video is copy-protected: only its own app can play it."
         PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
         PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
         PlaybackException.ERROR_CODE_DECODING_FAILED,
         PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
         PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
-            "The TV can't decode this video's format. Another server on the website may send a different one."
+            "The TV can't play this format. Try another server."
         else -> "Couldn't play this video (${e.errorCodeName.removePrefix("ERROR_CODE_").lowercase(Locale.ROOT).replace('_', ' ')})."
     }
 
