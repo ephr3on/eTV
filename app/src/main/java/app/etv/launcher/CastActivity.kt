@@ -224,6 +224,8 @@ class CastActivity : Activity() {
 
         buildSkipBar()
         buildChrome()
+        // Subtitles over the controls' dim (they stay bright), under the cards.
+        subtitle.bringToFront()
         buildUpNext()
         buildError()
 

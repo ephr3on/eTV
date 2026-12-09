@@ -706,7 +706,7 @@ class CastService : Service() {
         val token = ++searchToken
         if (q.name.isBlank()) {
             o.state = NEED_NAME
-            o.message = "The website doesn't say which film this is. Type its name in Castify on your phone."
+            o.message = "Which film is this? Type its name in Castify."
             onlineChanged()
             return o
         }
@@ -715,10 +715,10 @@ class CastService : Service() {
         if (chosen == null) {
             o.match = null
             o.candidates = emptyList()
-            o.message = "Looking for subtitles for “$q”…"
+            o.message = "Looking for “$q”…"
         } else {
             o.match = chosen
-            o.message = "Looking for subtitles for ${describe(chosen, q)}…"
+            o.message = "Looking for ${describe(chosen, q)}…"
         }
         onlineChanged()
         val langs = subtitleLanguages()
@@ -736,9 +736,9 @@ class CastService : Service() {
                     o.state = ERROR
                     val said = e.message.orEmpty()
                     o.message = if (said.startsWith("the subtitle service answered")) {
-                        "The subtitle service isn't answering right now (${said.substringAfterLast(' ')}). Try again in a minute."
+                        "The subtitle service is busy. Try again in a minute."
                     } else {
-                        "The TV couldn't reach the subtitle service. Check the TV's internet connection, then try again."
+                        "Can't reach the subtitle service. Check the TV's internet."
                     }
                 }
                 onlineChanged()
@@ -756,20 +756,19 @@ class CastService : Service() {
         when {
             m == null -> {
                 o.state = NOT_FOUND
-                o.message = "No film or series called “${q.name}” was found. Type its English name in Castify on your phone."
+                o.message = "Nothing found for “${q.name}”. Type its name in Castify."
             }
             r.subtitles.isEmpty() -> {
                 o.state = NOT_FOUND
-                o.message = "Found ${describe(m, q)}, but nobody has shared subtitles for it yet." +
-                    if (o.candidates.size > 1) " Wrong film? Choose another in Castify." else ""
+                o.message = "No subtitles yet for ${describe(m, q)}."
             }
             r.subtitles.none { it.language in langs } -> {
                 o.state = DONE
-                o.message = "No ${languageNames(langs)} subtitles for ${describe(m, q)} yet: these are in other languages."
+                o.message = "None in ${languageNames(langs)}: other languages."
             }
             else -> {
                 o.state = DONE
-                o.message = "${r.subtitles.size} found for ${describe(m, q)}"
+                o.message = "${r.subtitles.size} found"
             }
         }
         // Found by itself, for a film with nothing to show: say so once (it's never put on unasked).
@@ -777,7 +776,7 @@ class CastService : Service() {
             subtitleChoiceId() == QueueItem.OFF && r.subtitles.any { it.language in langs }
         ) {
             val lang = r.subtitles.first().languageName
-            notice("$lang subtitles found online · press the yellow button")
+            notice("$lang subtitles found · Yellow")
         }
     }
 
