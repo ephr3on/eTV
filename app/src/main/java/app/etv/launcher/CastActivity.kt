@@ -94,6 +94,7 @@ class CastActivity : Activity() {
     private lateinit var speedPill: PillButton
     private lateinit var sleepPill: PillButton
     private lateinit var timeline: Timeline
+    private lateinit var pickerRow: LinearLayout
 
     // Skipping with the controls hidden: just the bar.
     private lateinit var skipBar: FrameLayout
@@ -373,6 +374,7 @@ class CastActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        pickerRow = pickers
         subsPill = PillButton(this, R.drawable.player_subtitles).apply { keyColor = 0xFFF2C94C.toInt() }
         soundPill = PillButton(this, R.drawable.player_audio).apply { keyColor = 0xFF4F8FE8.toInt() }
         qualityPill = PillButton(this, R.drawable.player_quality).apply { keyColor = 0xFF4CB86A.toInt() }
@@ -682,6 +684,8 @@ class CastActivity : Activity() {
         }
         sleepPill.active = svc.sleep != CastService.Sleep.OFF
         val target = pendingSeekMs
+        // While a skip waits, the bubble over the bar has the room the buttons over it had.
+        pickerRow.visibility = if (target != null) View.INVISIBLE else View.VISIBLE
         timeline.set(s.positionMs, s.durationMs, s.bufferedMs, target, s.live)
         skipLine.set(s.positionMs, s.durationMs, s.bufferedMs, target, s.live)
         // A control that went away takes the ring back to the bar.
@@ -697,7 +701,7 @@ class CastActivity : Activity() {
 
         // Subtitles move up out of the controls' way.
         val up = when {
-            controls -> -dp(150f)
+            controls -> -dp(76f)
             skipping -> -dp(80f)
             else -> 0f
         }
@@ -783,7 +787,7 @@ class CastActivity : Activity() {
         return listOf(
             shown(backBtn, queuePill),
             shown(prevBtn, back10, playBtn, fwd10, nextBtn),
-            shown(subsPill, soundPill, qualityPill, sleepPill, speedPill),
+            if (pickerRow.visibility == View.VISIBLE) shown(subsPill, soundPill, qualityPill, sleepPill, speedPill) else emptyList(),
             listOf(timeline),
         )
     }
@@ -796,6 +800,12 @@ class CastActivity : Activity() {
     }
 
     private fun moveRing(dy: Int, dx: Int) {
+        // Leaving the bar with a skip still waiting: make it now (the buttons over the bar come back).
+        if (dy != 0 && pendingSeekMs != null) {
+            handler.removeCallbacks(applySeek)
+            applySeek.run()
+            pickerRow.visibility = View.VISIBLE
+        }
         val rows = rows().filter { it.isNotEmpty() }
         val cur = ringOn ?: timeline
         val r = rows.indexOfFirst { it.contains(cur) }.coerceAtLeast(0)
@@ -1399,7 +1409,7 @@ class CastActivity : Activity() {
                 placeRing(timeline)
                 subtitle.text = "— Where are you going?\n— Home. Wherever that is now."
                 subtitle.visibility = View.VISIBLE
-                subtitle.translationY = -dp(150f)
+                subtitle.translationY = -dp(76f)
             }
             "controls-up" -> {
                 chrome.visibility = View.VISIBLE
@@ -1430,6 +1440,7 @@ class CastActivity : Activity() {
                 chrome.alpha = 1f
                 controls = true
                 timeline.set(48 * 60_000L, dur, 55 * 60_000L, 63 * 60_000L, false)
+                pickerRow.visibility = View.INVISIBLE
                 placeRing(timeline)
             }
             "error" -> {
