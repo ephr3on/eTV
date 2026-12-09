@@ -1,0 +1,49 @@
+// eTV Cast: films and videos sent from a phone (the Castify Safari extension, or anything that can
+// send a little JSON over the home network), played by the TV itself. Once the phone has sent the
+// link, it isn't needed any more: lock it, close Safari, the film plays on.
+//
+// Media3 is the player, at the same version as the AirPlay module's (one copy in the APK).
+plugins {
+    id("com.android.library")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "app.etv.cast"
+    compileSdk = 35
+
+    defaultConfig {
+        minSdk = 21
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
+    }
+
+    // The web server's test runs on a computer, without Android (Log just does nothing there).
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    // The media session: the remote's media keys, Now playing on the home screen, the athan's pause.
+    implementation("androidx.media:media:1.7.0")
+    // The player: HLS (.m3u8), DASH (.mpd) and plain files (.mp4, .webm, .mkv), with subtitles.
+    implementation("androidx.media3:media3-exoplayer:1.3.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.3.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.3.1")
+
+    testImplementation("junit:junit:4.13.2")
+}

@@ -180,6 +180,25 @@
             </intent-filter>
         </activity>
 
+        <!-- eTV Cast: a film sent from a phone (Castify in Safari), played by the TV itself. Its own
+             task, so closing it returns to whatever was on screen; and, with the player, its own
+             process, so the home screen never depends on it. -->
+        <activity
+            android:name=".CastActivity"
+            android:process=":cast"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="landscape"
+            android:taskAffinity="app.etv.launcher.cast"
+            android:theme="@style/Theme.ETV">
+            <intent-filter>
+                <action android:name="app.etv.cast.SHOW" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <!-- Hears back from Android's installer during an update. -->
         <receiver
             android:name=".UpdateReceiver"
