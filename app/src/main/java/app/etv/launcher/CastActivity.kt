@@ -21,35 +21,43 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import app.etv.cast.CastPlayer
 import app.etv.cast.CastService
+import app.etv.cast.QueueItem
+import app.etv.cast.SubtitleSearch
+import java.text.DateFormat
+import java.util.Date
 
 /**
- * A film sent from a phone (eTV Cast), on the TV. It comes up by itself when something is sent, in
- * its own task (so closing it returns to whatever was on), and lives in the ":cast" process with the
- * player. The phone isn't needed: everything is on the remote.
+ * A film sent from a phone (eTV Cast), on the TV: WanaSi's player, in eTV's colours. It comes up by
+ * itself when something is sent, in its own task (so closing it returns to whatever was on), and
+ * lives in the ":cast" process with the player. The phone isn't needed: everything is on the remote.
+ *
+ * Controls hidden (just the film):
  *
  * | Key | What it does |
  * |---|---|
- * | OK, Play / Pause | Pause / play (after an error: try again; at "Up next": play it now) |
- * | Left / Right, ◀◀ / ▶▶ | 10 seconds back / on; hold for 30 s, then 1 minute steps |
- * | P+ / P−, Page up / down | 5 minutes on / back |
- * | ⏭ / ⏮ | The next / previous film in the queue (without a queue: half a minute) |
- * | 1 – 9 | 10 % – 90 % of the way through; 0 starts from the beginning |
- * | Up, Down, Info | Shows the bar |
- * | Yellow, Subtitles | The subtitles list: Off, the film's subtitles, their timing (◀ ▶), and those found online |
- * | Green | Quality: automatic, or one of the video's qualities |
- * | Red | The queue: Up / Down, OK plays, Back closes |
- * | Blue, Audio | The next sound track, when there are several |
- * | Back | Hides the bar, then ends it (where you got to is remembered) |
- * | Stop | Ends it |
- * | Home | Leaves it playing (it's in Now playing on the home screen) |
+ * | OK, Play / Pause | Pause / play, and shows the controls |
+ * | Left / Right, ◀◀ / ▶▶ | Skips at once: 10 s, then 30 s, 1 min, 2 min the longer you go (only the bar shows) |
+ * | Up / Down, Info | Shows the controls |
+ * | 0 – 9 | 0: the beginning; 1 – 9: 10 % – 90 % of the way |
+ * | P+ / P− | 5 minutes on / back |
+ * | ⏭ / ⏮ | The next / previous film in the queue |
+ * | Yellow (Subtitles), Green, Blue (Audio), Red | Subtitles, Quality, Sound, the Queue |
+ * | Back | Leaves the film (where you got to is remembered) |
+ *
+ * Controls shown: the ring starts on the progress bar (◀ ▶ skip, OK plays / pauses or jumps now).
+ * Up goes to the buttons over it (Subtitles, Sound, Quality, Speed, Sleep timer), then to ⏮ −10 ⏯
+ * +10 ⏭, then to Back and the Queue at the top. Back hides the controls.
  */
 class CastActivity : Activity() {
 
     companion object {
-        private const val OSD_MS = 4_500L
+        private const val CONTROLS_MS = 5_000L
         private const val HINT_MS = 4_000L
         private const val SEEK_APPLY_MS = 650L
         private const val PAGE_MS = 5 * 60_000L
+        private const val SKIP_BAR_MS = 1_600L
+        private val SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+        private val SLEEP_MINUTES = listOf(15, 30, 45, 60, 90, 120)
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -60,57 +68,79 @@ class CastActivity : Activity() {
     private lateinit var videoBox: AspectBox
     private lateinit var videoSurface: SurfaceView
     private lateinit var room: FrameLayout
+    private lateinit var door: FrameLayout
     private lateinit var doorTop: TextView
     private lateinit var doorBig: TextView
     private lateinit var doorNote: TextView
+    private lateinit var doorSpin: SpinnerView
     private lateinit var subtitle: TextView
-    private lateinit var osd: LinearLayout
-    private lateinit var osdTitle: TextView
-    private lateinit var osdMeta: TextView
-    private lateinit var osdBar: LineProgress
-    private lateinit var osdTimes: TextView
-    private lateinit var osdKeys: TextView
+    private lateinit var centreSpin: SpinnerView
     private lateinit var hint: TextView
+
+    // The controls (WanaSi's player).
+    private lateinit var chrome: FrameLayout
+    private lateinit var backBtn: RoundIcon
+    private lateinit var titleView: TextView
+    private lateinit var subView: TextView
+    private lateinit var queuePill: PillButton
+    private lateinit var prevBtn: RoundIcon
+    private lateinit var back10: RoundIcon
+    private lateinit var playBtn: RoundIcon
+    private lateinit var fwd10: RoundIcon
+    private lateinit var nextBtn: RoundIcon
+    private lateinit var subsPill: PillButton
+    private lateinit var soundPill: PillButton
+    private lateinit var qualityPill: PillButton
+    private lateinit var speedPill: PillButton
+    private lateinit var sleepPill: PillButton
+    private lateinit var timeline: Timeline
+
+    // Skipping with the controls hidden: just the bar.
+    private lateinit var skipBar: FrameLayout
+    private lateinit var skipLine: Timeline
+
+    // Cards: what went wrong, what's next, the sleep timer's last minute.
+    private lateinit var errorCard: LinearLayout
+    private lateinit var errorText: TextView
+    private lateinit var errorRow: LinearLayout
+    private lateinit var upNextCard: FrameLayout
+    private lateinit var upNextLabel: TextView
+    private lateinit var upNextTitle: TextView
+    private lateinit var upNextSite: TextView
+    private lateinit var upNextLine: CountdownLine
+    private lateinit var upNextRow: LinearLayout
+    private lateinit var sleepNote: TextView
 
     private var openedAt = 0L
     private var seenMedia = false
     private var seq = -1L
-    private var osdUntil = 0L
-    private var osdShown = false
     private var loadingSince = 0L
     private var endedAt = 0L
-
-    /** Left / Right add up while held; the player jumps once, when you let go. */
-    private var pendingSeekMs: Long? = null
-
-    // The subtitles list (Yellow).
-    private lateinit var subsPanel: LinearLayout
-    private lateinit var subsScroll: android.widget.ScrollView
-    private lateinit var subsList: LinearLayout
-    private lateinit var subsNote: TextView
-    private var subsOpen = false
-    private var subsRows: List<SubRow> = emptyList()
-    private var subsKey = ""
-    private var subsShownKey = ""
     private var noticeSeq = -1L
+    private var screenOn = false
 
-    /** One line of the subtitles list. [key] keeps your place when it changes. */
-    private class SubRow(
-        val key: String,
-        val text: String,
-        val detail: String = "",
-        val pickable: Boolean = true,
-        val header: Boolean = false,
-        val action: (() -> Unit)? = null,
-    )
+    private var controls = false
+    private var controlsUntil = 0L
+    /** The control the remote's ring is on. */
+    private var ringOn: View? = null
 
-    // The queue (Red).
-    private lateinit var queuePanel: LinearLayout
-    private lateinit var queueScroll: android.widget.ScrollView
-    private lateinit var queueList: LinearLayout
-    private var queueOpen = false
-    private var queueIndex = 0
-    private var queueIds: List<Long> = emptyList()
+    /** Left / Right add up while pressed; the player jumps once, a moment after the last press. */
+    private var pendingSeekMs: Long? = null
+    private var presses = 0
+    private var skipBarUntil = 0L
+
+    /** The card buttons the ring moves between (an error, what's next). */
+    private var cardButtons: List<CardButton> = emptyList()
+    private var cardIndex = 0
+    private var cardKind = ""
+    private var upNextStartedAt = 0L
+
+    /** The picker open over the film (subtitles, quality, ...), and what it showed. */
+    private var sheet: Sheet? = null
+    private var sheetKind = ""
+    private var sheetSig = ""
+
+    private val service: CastService? get() = Cast.service
 
     /** eTV's own subtitles follow the film closely (ten times a second). */
     private val subTick = object : Runnable {
@@ -119,8 +149,6 @@ class CastActivity : Activity() {
             handler.postDelayed(this, 100L)
         }
     }
-
-    private val service: CastService? get() = Cast.service
 
     private val tick = object : Runnable {
         override fun run() {
@@ -134,14 +162,15 @@ class CastActivity : Activity() {
     private val applySeek = Runnable {
         val target = pendingSeekMs ?: return@Runnable
         pendingSeekMs = null
+        presses = 0
         service?.player?.seekTo(target)
+        skipBarUntil = SystemClock.elapsedRealtime() + SKIP_BAR_MS
     }
 
     // ---------------- set up ----------------
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // This screen lives in the cast process: read eTV's look afresh (it may have changed).
         @Suppress("DEPRECATION")
         getSharedPreferences("etv", Context.MODE_MULTI_PROCESS)
@@ -161,7 +190,7 @@ class CastActivity : Activity() {
             override fun surfaceDestroyed(h: SurfaceHolder) { service?.player?.clearSurface(h.surface) }
         })
 
-        // The calm screen while it loads, after an error, and at the end.
+        // The calm screen while it loads, for sound only, and at the end.
         room = FrameLayout(this).apply { setBackgroundColor(pal.bg) }
         room.addView(ArchBackgroundView(this).apply {
             outer = pal.frame1
@@ -190,28 +219,48 @@ class CastActivity : Activity() {
             rightMargin = dpi(80f)
         })
 
-        buildOsd()
+        centreSpin = SpinnerView(this).apply {
+            accent = this@CastActivity.accent
+            visibility = View.GONE
+        }
+        root.addView(centreSpin, FrameLayout.LayoutParams(dpi(60f), dpi(60f), Gravity.CENTER))
+
+        buildSkipBar()
+        buildChrome()
+        buildUpNext()
+        buildError()
+
+        sleepNote = TextView(this).apply {
+            typeface = Fonts.body(this@CastActivity, 500)
+            sp(14f)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dpi(20f), dpi(10f), dpi(20f), dpi(10f))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22f)
+                setColor(Look.withAlpha(pal.bg, 0xF0))
+                setStroke(dpi(1f), Look.withAlpha(accent, 0x99))
+            }
+            visibility = View.GONE
+        }
+        root.addView(sleepNote, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dpi(28f) })
 
         hint = TextView(this).apply {
             typeface = Fonts.body(this@CastActivity, 400)
-            sp(13f)
+            sp(14f)
             setTextColor(Color.WHITE)
-            setPadding(dpi(16f), dpi(8f), dpi(16f), dpi(8f))
+            setPadding(dpi(18f), dpi(9f), dpi(18f), dpi(9f))
             background = GradientDrawable().apply {
-                cornerRadius = dp(18f)
-                setColor(Look.withAlpha(Color.BLACK, 150))
+                cornerRadius = dp(20f)
+                setColor(Look.withAlpha(Color.BLACK, 0xC7))
+                setStroke(dpi(1f), Look.withAlpha(Color.WHITE, 0x2E))
             }
             alpha = 0f
         }
         root.addView(hint, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
-            topMargin = dpi(28f)
-            marginEnd = dpi(36f)
+            topMargin = dpi(80f)
+            marginEnd = dpi(32f)
         })
-
-        buildQueue()
-        buildSubtitles()
-        // Messages stay on top of the lists.
-        hint.bringToFront()
 
         setContentView(root)
         openedAt = SystemClock.elapsedRealtime()
@@ -225,7 +274,7 @@ class CastActivity : Activity() {
     }
 
     private fun buildDoor() {
-        val door = FrameLayout(this)
+        door = FrameLayout(this)
         door.addView(DoorwayView(this).apply {
             stroke = accent
             fill = Look.withAlpha(accent, 22)
@@ -241,343 +290,195 @@ class CastActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         doorNote = tv(13.5f, 300, false, pal.muted).apply { gravity = Gravity.CENTER }
+        doorSpin = SpinnerView(this).apply { accent = this@CastActivity.accent }
         col.addView(doorTop, LinearLayout.LayoutParams(-2, -2))
         col.addView(doorBig, LinearLayout.LayoutParams(dpi(290f), -2).apply { topMargin = dpi(20f) })
         col.addView(doorNote, LinearLayout.LayoutParams(dpi(290f), -2).apply { topMargin = dpi(20f) })
+        col.addView(doorSpin, LinearLayout.LayoutParams(dpi(34f), dpi(34f)).apply { topMargin = dpi(22f) })
         door.addView(col, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER).apply { topMargin = dpi(30f) })
         room.addView(door, FrameLayout.LayoutParams(-1, -1))
     }
 
-    private fun buildOsd() {
-        osd = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dpi(56f), dpi(70f), dpi(56f), dpi(30f))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(Look.withAlpha(Color.BLACK, 215), Color.TRANSPARENT),
-            )
+    private fun scrim(top: Boolean) = View(this).apply {
+        background = GradientDrawable(
+            if (top) GradientDrawable.Orientation.TOP_BOTTOM else GradientDrawable.Orientation.BOTTOM_TOP,
+            intArrayOf(Look.withAlpha(Color.BLACK, 0xE6), Look.withAlpha(Color.BLACK, 0x66), Color.TRANSPARENT),
+        )
+    }
+
+    private fun buildChrome() {
+        chrome = FrameLayout(this).apply {
             alpha = 0f
+            visibility = View.GONE
         }
-        osdTitle = tv(22f, 500, true, Color.WHITE).apply {
+        // A light dim over the whole picture, deeper at the top and bottom where the controls sit.
+        chrome.addView(View(this).apply { setBackgroundColor(Look.withAlpha(Color.BLACK, 0x40)) }, FrameLayout.LayoutParams(-1, -1))
+        chrome.addView(scrim(true), FrameLayout.LayoutParams(-1, dpi(140f), Gravity.TOP))
+        chrome.addView(scrim(false), FrameLayout.LayoutParams(-1, dpi(210f), Gravity.BOTTOM))
+
+        // Top: Back, the title, and the queue at the end.
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpi(16f), dpi(16f), dpi(16f), dpi(8f))
+        }
+        backBtn = RoundIcon(this, R.drawable.player_back, 10f)
+        top.addView(backBtn, LinearLayout.LayoutParams(dpi(44f), dpi(44f)))
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleView = tv(20f, 600, true, Color.WHITE).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setShadowLayer(dp(3f), 0f, dp(1f), 0x88000000.toInt())
+        }
+        subView = tv(14f, 400, false, Look.withAlpha(Color.WHITE, 0xAA)).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        osd.addView(osdTitle, LinearLayout.LayoutParams(-1, -2))
-        osdMeta = tv(12.5f, 400, false, Look.withAlpha(Color.WHITE, 170)).apply { maxLines = 1 }
-        osd.addView(osdMeta, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(6f) })
-        osdBar = LineProgress(this).apply {
-            track = Look.withAlpha(Color.WHITE, 70)
-            fillColor = accent
+        titles.addView(titleView, LinearLayout.LayoutParams(-1, -2))
+        titles.addView(subView, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(5f) })
+        top.addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply {
+            marginStart = dpi(10f)
+            marginEnd = dpi(10f)
+        })
+        queuePill = PillButton(this, R.drawable.player_queue, outlined = true).apply { keyColor = 0xFFE5484D.toInt() }
+        top.addView(queuePill, LinearLayout.LayoutParams(-2, -2))
+        chrome.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        // Centre: always five places, so Play stays in the middle.
+        val centre = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        osd.addView(osdBar, LinearLayout.LayoutParams(-1, dpi(6f)).apply { topMargin = dpi(16f) })
-        osdTimes = tv(13f, 400, false, Look.withAlpha(Color.WHITE, 210))
-        osd.addView(osdTimes, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(10f) })
-        osdKeys = tv(11.5f, 300, false, Look.withAlpha(Color.WHITE, 140)).apply { maxLines = 1 }
-        osd.addView(osdKeys, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(12f) })
-        root.addView(osd, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        prevBtn = RoundIcon(this, R.drawable.player_previous, 11f)
+        back10 = RoundIcon(this, R.drawable.player_replay_10, 16f)
+        playBtn = RoundIcon(this, R.drawable.player_pause, 24f).apply { accent = this@CastActivity.accent }
+        fwd10 = RoundIcon(this, R.drawable.player_forward_10, 16f)
+        nextBtn = RoundIcon(this, R.drawable.player_next, 11f)
+        centre.addView(prevBtn, LinearLayout.LayoutParams(dpi(48f), dpi(48f)).apply { marginEnd = dpi(4f) })
+        centre.addView(back10, LinearLayout.LayoutParams(dpi(58f), dpi(58f)))
+        centre.addView(playBtn, LinearLayout.LayoutParams(dpi(88f), dpi(88f)).apply {
+            marginStart = dpi(18f)
+            marginEnd = dpi(18f)
+        })
+        centre.addView(fwd10, LinearLayout.LayoutParams(dpi(58f), dpi(58f)))
+        centre.addView(nextBtn, LinearLayout.LayoutParams(dpi(48f), dpi(48f)).apply { marginStart = dpi(4f) })
+        chrome.addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+
+        // Bottom: the pickers, then the times and the progress bar.
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpi(16f), dpi(8f), dpi(16f), dpi(14f))
+        }
+        val pickers = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        subsPill = PillButton(this, R.drawable.player_subtitles).apply { keyColor = 0xFFF2C94C.toInt() }
+        soundPill = PillButton(this, R.drawable.player_audio).apply { keyColor = 0xFF4F8FE8.toInt() }
+        qualityPill = PillButton(this, R.drawable.player_quality).apply { keyColor = 0xFF4CB86A.toInt() }
+        speedPill = PillButton(this, R.drawable.player_speed)
+        sleepPill = PillButton(this, R.drawable.player_sleep).apply { activeColor = accent }
+        for (p in listOf(subsPill, soundPill, qualityPill)) pickers.addView(p, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dpi(4f) })
+        pickers.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        pickers.addView(sleepPill, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dpi(4f) })
+        pickers.addView(speedPill, LinearLayout.LayoutParams(-2, -2))
+        bottom.addView(pickers, LinearLayout.LayoutParams(-1, -2))
+        timeline = Timeline(this).apply { accent = this@CastActivity.accent }
+        bottom.addView(timeline, LinearLayout.LayoutParams(-1, dpi(96f)).apply { topMargin = -dpi(44f) })
+        chrome.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+        root.addView(chrome, FrameLayout.LayoutParams(-1, -1))
     }
 
-    private fun buildSubtitles() {
-        subsPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dpi(28f), dpi(36f), dpi(28f), dpi(24f))
+    private fun buildSkipBar() {
+        skipBar = FrameLayout(this).apply {
+            visibility = View.GONE
+            alpha = 0f
+        }
+        skipBar.addView(View(this).apply {
             background = GradientDrawable(
-                GradientDrawable.Orientation.RIGHT_LEFT,
-                intArrayOf(Look.withAlpha(Color.BLACK, 235), Look.withAlpha(Color.BLACK, 200)),
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(Look.withAlpha(Color.BLACK, 0xE6), Look.withAlpha(Color.BLACK, 0x73), Color.TRANSPARENT),
             )
+        }, FrameLayout.LayoutParams(-1, dpi(160f), Gravity.BOTTOM))
+        skipLine = Timeline(this).apply {
+            accent = this@CastActivity.accent
+            display = true
+        }
+        skipBar.addView(skipLine, FrameLayout.LayoutParams(-1, dpi(96f), Gravity.BOTTOM).apply {
+            leftMargin = dpi(16f)
+            rightMargin = dpi(16f)
+            bottomMargin = dpi(14f)
+        })
+        root.addView(skipBar, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            cornerRadius = dp(16f)
+            setColor(Look.withAlpha(pal.bg, 0xF5))
+            setStroke(dpi(1f), pal.tileStroke)
+        }
+        setPadding(dpi(28f), dpi(24f), dpi(28f), dpi(22f))
+    }
+
+    private fun buildError() {
+        errorCard = card().apply {
+            gravity = Gravity.CENTER_HORIZONTAL
             visibility = View.GONE
         }
-        subsPanel.addView(tv(20f, 500, true, Color.WHITE).apply { text = "Subtitles" })
-        subsNote = tv(11.5f, 300, false, Look.withAlpha(Color.WHITE, 150)).apply {
-            text = "Up / Down  ·  OK chooses  ·  Back closes"
+        errorCard.addView(View(this).apply {
+            background = getDrawable(R.drawable.player_error)?.mutate()?.apply { setTint(accent) }
+        }, LinearLayout.LayoutParams(dpi(40f), dpi(40f)))
+        errorCard.addView(tv(19f, 600, true, pal.text).apply {
+            text = "Couldn't play this"
+            gravity = Gravity.CENTER
+        }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpi(12f) })
+        errorText = tv(13.5f, 300, false, pal.muted).apply {
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.25f)
         }
-        subsPanel.addView(subsNote, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(6f) })
-        subsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        subsScroll = android.widget.ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(subsList, FrameLayout.LayoutParams(-1, -2))
+        errorCard.addView(errorText, LinearLayout.LayoutParams(dpi(460f), -2).apply { topMargin = dpi(8f) })
+        errorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
         }
-        subsPanel.addView(subsScroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dpi(16f) })
-        root.addView(subsPanel, FrameLayout.LayoutParams(dpi(500f), -1, Gravity.END))
+        errorCard.addView(errorRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpi(18f) })
+        root.addView(errorCard, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
     }
 
-    private fun openSubtitles() {
-        val svc = service ?: return
-        if (queueOpen) closeQueue()
-        subsOpen = true
-        subsKey = svc.subtitleChoiceId()
-        // Not looked for yet: look now (it's what you'd want, opening this).
-        val o = svc.online
-        if (svc.player.hasMedia && (o == null || o.itemId != svc.currentItemId || o.state == CastService.IDLE)) svc.searchOnline()
-        renderSubtitles(force = true)
-        subsPanel.visibility = View.VISIBLE
-        setOsd(false)
-    }
-
-    private fun closeSubtitles() {
-        subsOpen = false
-        subsPanel.visibility = View.GONE
-    }
-
-    private fun sourceName(source: String) = when (source) {
-        "page" -> "from the website"
-        "added" -> "from your phone"
-        "online", "search", "opensubtitles" -> "found online"
-        "stream" -> "in the video"
-        else -> ""
-    }
-
-    private fun subtitleRows(svc: CastService): List<SubRow> {
-        val rows = ArrayList<SubRow>()
-        val chosen = svc.subtitleChoiceId()
-        rows += SubRow("off", (if (chosen == app.etv.cast.QueueItem.OFF) "✓  " else "     ") + "Off") {
-            svc.selectSubtitle(app.etv.cast.QueueItem.OFF)
-            flashHint("Subtitles off")
-        }
-        for (o in svc.subtitleOptions()) {
-            rows += SubRow("sub:" + o.id, (if (o.id == chosen) "✓  " else "     ") + o.label, sourceName(o.source)) {
-                svc.selectSubtitle(o.id)
-                flashHint("Subtitles: ${o.label}")
-            }
-        }
-        // Timing: for eTV's own subtitles (the video's own come with theirs).
-        if (chosen != app.etv.cast.QueueItem.OFF && !svc.streamSubtitlesShown()) {
-            rows += SubRow(
-                "timing", "     " + svc.timingText(svc.subtitleDelayMs).replace("Subtitle timing: ", "Timing: "),
-                "◀ earlier  ·  ▶ later  ·  OK puts it back",
-            ) {
-                svc.moveSubtitles(0L)
-                flashHint(svc.timingText(0L))
-            }
-        }
-
-        val langs = svc.subtitleLanguages().joinToString(", ") { app.etv.cast.SubtitleSearch.language(it).second }
-        rows += SubRow("h:online", "Found online", "$langs first  ·  Customise → Cast changes that", pickable = false, header = true)
-        val o = svc.online?.takeIf { it.itemId == svc.currentItemId }
-        val castify = "In Castify on your phone: Subtitles → Change, to type the film's name"
-        when (o?.state) {
-            null, CastService.IDLE -> rows += SubRow("search", "     Look for subtitles online") { svc.searchOnline() }
-            CastService.SEARCHING -> rows += SubRow("info", "     " + o.message, pickable = false)
-            CastService.DONE -> {
-                o.match?.let { m ->
-                    rows += SubRow("info", "     For: ${m.name}" + (if (m.year.isNotEmpty()) " (${m.year})" else ""), o.message, pickable = false)
-                }
-                for (r in o.results) {
-                    val sid = o.used[r.id]
-                    val showing = sid != null && sid == chosen
-                    val state = when {
-                        o.downloading == r.id -> "Downloading…"
-                        showing -> "showing"
-                        sid != null -> "downloaded  ·  OK shows it"
-                        o.failed == r.id -> "couldn't download: try another"
-                        else -> "OK downloads it"
-                    }
-                    rows += SubRow("r:" + r.id, (if (showing) "✓  " else "     ") + r.label, state) {
-                        if (o.downloading != null) return@SubRow
-                        svc.useOnlineLater(r.id) { label, error ->
-                            if (error != null) flashHint(error) else if (label != null) flashHint("Subtitles: $label")
-                        }
-                    }
-                }
-                rows += SubRow("wrong", "     Not the right film?", castify, pickable = false)
-            }
-            else -> {
-                rows += SubRow("info", "     " + o.message, pickable = false)
-                if (o.state == CastService.ERROR) rows += SubRow("again", "     Try again") { svc.searchOnline() }
-                if (o.state != CastService.ERROR) rows += SubRow("wrong", "     " + castify, pickable = false)
-            }
-        }
-        rows += SubRow("h:phone", "From your phone", pickable = false, header = true)
-        rows += SubRow("phone", "     Castify can send a subtitle file (SRT, VTT, ASS) to the TV", pickable = false)
-        return rows
-    }
-
-    private fun renderSubtitles(force: Boolean = false) {
-        val svc = service ?: return
-        val rows = subtitleRows(svc)
-        val sig = rows.joinToString("|") { it.key + it.text + it.detail }
-        if (!force && sig == subsShownKey) return
-        subsShownKey = sig
-        subsRows = rows
-        val pickable = rows.filter { it.pickable }
-        // Your place: the same line as before, or what's chosen, or the first.
-        if (pickable.none { it.key == subsKey }) {
-            subsKey = pickable.firstOrNull { it.key == "sub:" + svc.subtitleChoiceId() }?.key
-                ?: pickable.firstOrNull { it.key == "off" && svc.subtitleChoiceId() == app.etv.cast.QueueItem.OFF }?.key
-                ?: pickable.firstOrNull()?.key ?: ""
-        }
-        subsList.removeAllViews()
-        var focusedView: View? = null
-        for (r in rows) {
-            val focused = r.pickable && r.key == subsKey
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dpi(14f), dpi(if (r.header) 16f else 9f), dpi(14f), dpi(9f))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(10f)
-                    setColor(if (focused) Look.withAlpha(accent, 90) else Color.TRANSPARENT)
-                }
-            }
-            row.addView(tv(if (r.header) 13f else 14.5f, if (r.header) 600 else 500, false,
-                if (r.header) Look.withAlpha(Color.WHITE, 200) else if (r.pickable) Color.WHITE else Look.withAlpha(Color.WHITE, 190)).apply {
-                text = r.text
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-            })
-            if (r.detail.isNotEmpty()) {
-                row.addView(tv(11.5f, 300, false, Look.withAlpha(Color.WHITE, 150)).apply {
-                    text = if (r.header) r.detail else "     " + r.detail
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(2f) })
-            }
-            subsList.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpi(2f) })
-            if (focused) focusedView = row
-        }
-        subsList.post {
-            focusedView?.let { subsScroll.smoothScrollTo(0, (it.top - dpi(120f)).coerceAtLeast(0)) }
-        }
-    }
-
-    private fun subtitlesKey(keyCode: Int, event: KeyEvent): Boolean {
-        val svc = service ?: return true
-        val pickable = subsRows.filter { it.pickable }
-        val i = pickable.indexOfFirst { it.key == subsKey }
-        when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_UP -> pickable.getOrNull((i - 1).coerceAtLeast(0))?.let { subsKey = it.key }
-            KeyEvent.KEYCODE_DPAD_DOWN -> pickable.getOrNull((i + 1).coerceAtMost(pickable.size - 1))?.let { subsKey = it.key }
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                if (subsKey == "timing") {
-                    val d = svc.moveSubtitles(if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -250L else 250L)
-                    flashHint(svc.timingText(d))
-                } else if (event.repeatCount == 0) {
-                    flashHint("◀ ▶ change the timing on the Timing line")
-                }
-            }
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                if (event.repeatCount == 0) pickable.getOrNull(i)?.action?.invoke()
-            }
-            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_PROG_YELLOW, KeyEvent.KEYCODE_CAPTIONS, KeyEvent.KEYCODE_ESCAPE -> {
-                if (event.repeatCount == 0) closeSubtitles()
-                return true
-            }
-            // The film's own keys still work.
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> { svc.player.toggle(); return true }
-            else -> return false
-        }
-        renderSubtitles(force = true)
-        return true
-    }
-
-    private fun buildQueue() {
-        queuePanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dpi(28f), dpi(36f), dpi(28f), dpi(24f))
+    private fun buildUpNext() {
+        upNextCard = FrameLayout(this).apply { visibility = View.GONE }
+        upNextCard.addView(View(this).apply {
             background = GradientDrawable(
-                GradientDrawable.Orientation.RIGHT_LEFT,
-                intArrayOf(Look.withAlpha(Color.BLACK, 235), Look.withAlpha(Color.BLACK, 200)),
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(Look.withAlpha(Color.BLACK, 0xD9), Color.TRANSPARENT),
             )
-            visibility = View.GONE
+        }, FrameLayout.LayoutParams(-1, -1))
+        val c = card()
+        upNextLabel = tv(13f, 600, false, accent)
+        upNextTitle = tv(19f, 600, true, pal.text).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
         }
-        queuePanel.addView(tv(20f, 500, true, Color.WHITE).apply { text = "Queue" })
-        queuePanel.addView(tv(11.5f, 300, false, Look.withAlpha(Color.WHITE, 150)).apply {
-            text = "Up / Down  ·  OK plays  ·  Back closes\nAdd films from Castify on your phone"
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(6f) })
-        queueList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        queueScroll = android.widget.ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(queueList, FrameLayout.LayoutParams(-1, -2))
-        }
-        queuePanel.addView(queueScroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dpi(16f) })
-        root.addView(queuePanel, FrameLayout.LayoutParams(dpi(460f), -1, Gravity.END))
+        upNextSite = tv(13f, 300, false, pal.muted).apply { maxLines = 1 }
+        upNextLine = CountdownLine(this).apply { accent = this@CastActivity.accent }
+        upNextRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        c.addView(upNextLabel, LinearLayout.LayoutParams(-2, -2))
+        c.addView(upNextTitle, LinearLayout.LayoutParams(dpi(320f), -2).apply { topMargin = dpi(8f) })
+        c.addView(upNextSite, LinearLayout.LayoutParams(dpi(320f), -2).apply { topMargin = dpi(4f) })
+        c.addView(upNextLine, LinearLayout.LayoutParams(dpi(320f), dpi(4f)).apply { topMargin = dpi(14f) })
+        c.addView(upNextRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpi(14f) })
+        upNextCard.addView(c, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+            rightMargin = dpi(48f)
+            bottomMargin = dpi(48f)
+        })
+        root.addView(upNextCard, FrameLayout.LayoutParams(-1, -1))
     }
 
-    private fun openQueue() {
-        val svc = service ?: return
-        if (subsOpen) closeSubtitles()
-        val items = svc.queueItems()
-        if (items.isEmpty()) {
-            flashHint("The queue is empty: add films from Castify on your phone")
-            return
-        }
-        queueOpen = true
-        queueIds = items.map { it.id }
-        queueIndex = queueIds.indexOf(svc.currentItemId).coerceAtLeast(0)
-        renderQueue()
-        queuePanel.visibility = View.VISIBLE
-    }
-
-    private fun closeQueue() {
-        queueOpen = false
-        queuePanel.visibility = View.GONE
-    }
-
-    private fun renderQueue() {
-        val svc = service ?: return
-        val items = svc.queueItems()
-        queueIds = items.map { it.id }
-        queueIndex = queueIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
-        queueList.removeAllViews()
-        items.forEachIndexed { i, item ->
-            val current = item.id == svc.currentItemId
-            val mark = when {
-                current -> "▶"
-                item.state == app.etv.cast.QueueItem.State.PLAYED -> "✓"
-                item.state == app.etv.cast.QueueItem.State.FAILED -> "!"
-                else -> "${i + 1}"
-            }
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dpi(14f), dpi(10f), dpi(14f), dpi(10f))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(10f)
-                    setColor(if (i == queueIndex) Look.withAlpha(accent, 90) else Color.TRANSPARENT)
-                }
-            }
-            row.addView(tv(14.5f, if (current) 600 else 500, false, Color.WHITE).apply {
-                text = "$mark   ${item.request.title.ifEmpty { item.request.site }}"
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            })
-            val detail = listOfNotNull(
-                item.request.site.takeIf { it.isNotEmpty() },
-                when {
-                    current -> "playing"
-                    item.state == app.etv.cast.QueueItem.State.FAILED -> "didn't play: send it again from your phone"
-                    item.state == app.etv.cast.QueueItem.State.PLAYED -> "watched"
-                    else -> null
-                },
-            ).joinToString("  ·  ")
-            if (detail.isNotEmpty()) {
-                row.addView(tv(11.5f, 300, false, Look.withAlpha(Color.WHITE, 160)).apply {
-                    text = detail
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(3f) })
-            }
-            queueList.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpi(4f) })
-        }
-        queueList.post {
-            queueList.getChildAt(queueIndex)?.let { queueScroll.smoothScrollTo(0, (it.top - dpi(80f)).coerceAtLeast(0)) }
-        }
-    }
-
-    private fun queueKey(keyCode: Int): Boolean {
-        val svc = service ?: return true
-        when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_UP -> { queueIndex = (queueIndex - 1).coerceAtLeast(0); renderQueue() }
-            KeyEvent.KEYCODE_DPAD_DOWN -> { queueIndex = (queueIndex + 1).coerceAtMost(queueIds.size - 1); renderQueue() }
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                val id = queueIds.getOrNull(queueIndex)
-                val item = svc.queueItems().firstOrNull { it.id == id }
-                closeQueue()
-                if (item != null && (item.id != svc.currentItemId || !svc.player.hasMedia)) svc.playItem(item, show = true)
-            }
-            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_PROG_RED, KeyEvent.KEYCODE_ESCAPE -> closeQueue()
-            else -> return false
-        }
-        return true
-    }
+    private fun button(icon: Int?, label: String, primary: Boolean) =
+        CardButton(this, icon, primary, accent, pal.onAccent).apply { this.label = label }
 
     // ---------------- lifecycle ----------------
 
@@ -587,6 +488,7 @@ class CastActivity : Activity() {
         service?.player?.onCues = ::showCues
         // Subtitle size may have changed in Customise.
         subtitle.sp(Cast.subtitleSp(this))
+        service?.let { noticeSeq = it.noticeSeq }
         handler.removeCallbacks(tick)
         handler.post(tick)
         handler.removeCallbacks(subTick)
@@ -597,7 +499,7 @@ class CastActivity : Activity() {
         service?.screenVisible = false
         handler.removeCallbacks(tick)
         handler.removeCallbacks(subTick)
-        // A held Left / Right still lands where it was going.
+        // A skip still waiting lands where it was going.
         if (pendingSeekMs != null) {
             handler.removeCallbacks(applySeek)
             applySeek.run()
@@ -607,6 +509,7 @@ class CastActivity : Activity() {
 
     override fun onDestroy() {
         service?.player?.let { if (it.onCues == ::showCues) it.onCues = null }
+        sheet?.dismiss()
         handler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -650,33 +553,43 @@ class CastActivity : Activity() {
         seenMedia = true
 
         // What the phone did (and what was found online), said on the TV.
-        if (noticeSeq < 0L) noticeSeq = svc.noticeSeq
         if (svc.noticeSeq != noticeSeq) {
             noticeSeq = svc.noticeSeq
-            if (svc.noticeText.isNotEmpty() && !subsOpen) flashHint(svc.noticeText)
+            if (svc.noticeText.isNotEmpty()) flashHint(svc.noticeText)
         }
-        // The list follows what's found and downloaded (it only redraws when that changes).
-        if (subsOpen) renderSubtitles()
 
         if (s.seq != seq) {
             // A new video.
             seq = s.seq
             pendingSeekMs = null
+            presses = 0
             loadingSince = now
             endedAt = 0L
-            showOsd()
-            if (s.resumedFromMs > 0) flashHint("Carrying on from ${clock(s.resumedFromMs)}  ·  0 starts from the beginning")
+            if (s.resumedFromMs > 0) flashHint("Carrying on from ${Timeline.clock(s.resumedFromMs)}  ·  0 starts from the beginning")
+        }
+
+        // The screen stays on while the film plays; paused (or asleep), the TV may rest.
+        val awake = s.state == CastPlayer.State.PLAYING || s.state == CastPlayer.State.BUFFERING || s.state == CastPlayer.State.LOADING
+        if (awake != screenOn) {
+            screenOn = awake
+            if (awake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
 
         videoBox.aspect = s.aspect
-        val calm = s.state == CastPlayer.State.LOADING || s.state == CastPlayer.State.ERROR || s.state == CastPlayer.State.ENDED
-        // Sound only (a radio stream, a song): the calm screen, with the bar over it.
-        room.visibility = if (calm || s.audioOnly) View.VISIBLE else View.GONE
-        if (calm) subtitle.visibility = View.GONE
         val upNextIn = if (svc.advanceAt > 0L) ((svc.advanceAt - now + 999L) / 1000L).coerceAtLeast(1L) else 0L
+        val error = s.state == CastPlayer.State.ERROR
+        val ended = s.state == CastPlayer.State.ENDED
+        val loading = s.state == CastPlayer.State.LOADING
 
-        when (s.state) {
-            CastPlayer.State.LOADING -> {
+        // The calm screen: loading, sound only, finished (without anything next), and behind an error.
+        val calm = loading || error || (ended && upNextIn == 0L) || s.audioOnly
+        room.visibility = if (calm) View.VISIBLE else View.GONE
+        door.visibility = if (error) View.GONE else View.VISIBLE
+        doorSpin.visibility = if (loading) View.VISIBLE else View.GONE
+        if (calm) subtitle.visibility = View.GONE
+        when {
+            loading -> {
                 set(doorTop, s.site.ifEmpty { "eTV Cast" })
                 set(doorBig, s.title.ifEmpty { "Loading…" })
                 set(doorNote, when {
@@ -685,20 +598,7 @@ class CastActivity : Activity() {
                     else -> "Getting the video ready…"
                 })
             }
-            CastPlayer.State.ERROR -> {
-                set(doorTop, "Couldn't play this")
-                set(doorBig, s.title.ifEmpty { s.site })
-                set(doorNote, (s.error ?: "Something went wrong.") +
-                    if (upNextIn > 0) "\n\nNext: ${svc.advanceTitle}, in $upNextIn s\nOK tries this one again  ·  Back closes"
-                    else "\n\nOK tries again  ·  Back closes")
-            }
-            CastPlayer.State.ENDED -> if (upNextIn > 0) {
-                // The queue goes on by itself.
-                endedAt = 0L
-                set(doorTop, "Up next")
-                set(doorBig, svc.advanceTitle)
-                set(doorNote, "Starts in $upNextIn s\n\nOK plays it now  ·  Back stops")
-            } else {
+            ended && upNextIn == 0L -> {
                 if (endedAt == 0L) endedAt = now
                 set(doorTop, s.site.ifEmpty { "eTV Cast" })
                 set(doorBig, "Finished")
@@ -707,65 +607,104 @@ class CastActivity : Activity() {
                 if (now - endedAt > 4_000L) {
                     svc.stopCast()
                     finish()
+                    return
                 }
             }
-            else -> if (s.audioOnly) {
+            s.audioOnly -> {
                 set(doorTop, s.site.ifEmpty { "eTV Cast" })
                 set(doorBig, s.title.ifEmpty { "Sound" })
                 set(doorNote, "♪  Sound only")
             }
         }
 
-        // The bar.
-        val shownPos = pendingSeekMs ?: s.positionMs
-        set(osdTitle, s.title.ifEmpty { s.site.ifEmpty { "eTV Cast" } })
-        val subLabel = svc.subtitleLabel()
-        val delay = svc.subtitleDelayMs
-        set(osdMeta, listOfNotNull(
+        // Cards: what went wrong, or what's next.
+        when {
+            error -> showError(s, svc, upNextIn)
+            ended && upNextIn > 0 -> showUpNext(svc, upNextIn)
+            else -> hideCards()
+        }
+
+        // The sleep timer's last minute.
+        val left = svc.sleepLeftMs()
+        val sleepSay = when {
+            left != null && left <= 60_000L -> "The sleep timer pauses the film in ${Timeline.clock(left)}  ·  OK: 15 more minutes"
+            svc.sleep == CastService.Sleep.END_OF_FILM && s.durationMs > 0 && s.durationMs - s.positionMs in 0..60_000L && !ended ->
+                "The sleep timer stops after this film  ·  OK: keep watching"
+            else -> ""
+        }
+        set(sleepNote, sleepSay)
+        sleepNote.visibility = if (sleepSay.isEmpty() || cardKind.isNotEmpty()) View.GONE else View.VISIBLE
+
+        // Loading in the middle of the film: a spinner (inside Play when the controls are up).
+        val buffering = s.state == CastPlayer.State.BUFFERING
+        centreSpin.visibility = if (buffering && !controls && !calm) View.VISIBLE else View.GONE
+        playBtn.loading = buffering
+        playBtn.setIcon(if (s.playWhenReady && !ended) R.drawable.player_pause else R.drawable.player_play)
+
+        // The controls: what they say.
+        set(titleView, s.title.ifEmpty { s.site.ifEmpty { "eTV Cast" } })
+        set(subView, listOfNotNull(
             s.site.takeIf { it.isNotEmpty() && s.title.isNotEmpty() },
             when {
-                s.videoHeight <= 0 -> null
-                s.qualities.size > 1 && s.quality == 0 -> "Automatic (${quality(s.videoHeight)})"
-                else -> quality(s.videoHeight)
+                s.state == CastPlayer.State.PAUSED -> if (svc.held) "Paused for the athan" else "Paused"
+                s.reconnecting -> "Reconnecting…"
+                else -> null
             },
-            subLabel.takeIf { it.isNotEmpty() }?.let {
-                "Subtitles: $it" + if (delay != 0L) " (${"%+.2f".format(delay / 1000.0)} s)" else ""
-            },
-            s.audio.takeIf { it.isNotEmpty() && s.audioChoices > 1 }?.let { "Sound: $it" },
             svc.queueItems().let { q ->
                 val i = q.indexOfFirst { it.id == svc.currentItemId }
                 q.getOrNull(i + 1)?.let { "Next: ${it.request.title.ifEmpty { it.request.site }}" }
             },
         ).joinToString("  ·  "))
-        osdBar.progress = when {
-            s.live -> -1f
-            s.durationMs > 0 -> shownPos.toFloat() / s.durationMs
-            else -> -1f
+        val queueSize = svc.queueItems().size
+        queuePill.label = if (queueSize > 1) "Queue · $queueSize" else "Queue"
+        queuePill.visibility = if (queueSize > 0) View.VISIBLE else View.GONE
+        prevBtn.visibility = if (svc.hasPrevious) View.VISIBLE else View.INVISIBLE
+        nextBtn.visibility = if (svc.hasNext) View.VISIBLE else View.INVISIBLE
+        val subLabel = svc.subtitleLabel()
+        subsPill.label = subLabel.ifEmpty { "Subtitles" }
+        val o = svc.online?.takeIf { it.itemId == svc.currentItemId }
+        subsPill.active = subLabel.isEmpty() && o?.state == CastService.DONE && o.results.isNotEmpty()
+        subsPill.activeColor = accent
+        soundPill.label = if (s.audio.isNotEmpty()) "Sound · ${s.audio}" else "Sound"
+        soundPill.visibility = if (s.audioChoices > 1) View.VISIBLE else View.GONE
+        qualityPill.label = when {
+            s.videoHeight <= 0 -> "Quality"
+            s.qualities.size > 1 && s.quality == 0 -> "Quality · Auto (${quality(s.videoHeight)})"
+            else -> "Quality · ${quality(s.videoHeight)}"
         }
-        set(osdTimes, buildString {
-            append(when {
-                pendingSeekMs != null -> if (pendingSeekMs!! >= s.positionMs) "▶▶" else "◀◀"
-                s.state == CastPlayer.State.BUFFERING && s.reconnecting -> "Reconnecting…"
-                s.state == CastPlayer.State.BUFFERING || s.state == CastPlayer.State.LOADING -> "Loading…"
-                s.state == CastPlayer.State.PAUSED -> if (svc.held) "Paused for the athan" else "Paused"
-                s.live -> "Live"
-                else -> "Playing"
-            })
-            append("      ")
-            append(clock(shownPos))
-            if (s.durationMs > 0 && !s.live) append("  /  ").append(clock(s.durationMs))
-        })
-        set(osdKeys, buildString {
-            append("OK pause   ◀ ▶ 10 s   P+ P− 5 min   0 – 9 jump")
-            if (s.qualities.size > 1) append("   Green quality")
-            append("   Yellow subtitles")
-            if (s.audioChoices > 1) append("   Blue sound")
-            append("   Red queue")
-            if (svc.hasNext) append("   ⏭ next")
-            append("   Back ends")
-        })
-        val paused = s.state == CastPlayer.State.PAUSED || s.state == CastPlayer.State.BUFFERING
-        setOsd(!queueOpen && !subsOpen && !calm && (paused || pendingSeekMs != null || now < osdUntil))
+        qualityPill.visibility = if (s.audioOnly) View.GONE else View.VISIBLE
+        speedPill.label = speedLabel(svc.player.speed)
+        speedPill.visibility = if (s.live) View.GONE else View.VISIBLE
+        sleepPill.label = when (svc.sleep) {
+            CastService.Sleep.OFF -> "Sleep timer"
+            CastService.Sleep.END_OF_FILM -> "End of this film"
+            CastService.Sleep.AT -> Timeline.clock(left ?: 0L)
+        }
+        sleepPill.active = svc.sleep != CastService.Sleep.OFF
+        val target = pendingSeekMs
+        timeline.set(s.positionMs, s.durationMs, s.bufferedMs, target, s.live)
+        skipLine.set(s.positionMs, s.durationMs, s.bufferedMs, target, s.live)
+        // A control that went away takes the ring back to the bar.
+        ringOn?.let { if (it.visibility != View.VISIBLE) placeRing(timeline) }
+
+        // The controls come and go; paused, they stay.
+        val paused = s.state == CastPlayer.State.PAUSED
+        if (controls && !paused && target == null && now > controlsUntil && sheet == null) setControls(false)
+        if (controls && (calm && !s.audioOnly || cardKind.isNotEmpty())) setControls(false)
+        // Skipping with the controls hidden: the bar, until a moment after the jump.
+        val skipping = !controls && cardKind.isEmpty() && !calm && (target != null || now < skipBarUntil)
+        fade(skipBar, skipping)
+
+        // Subtitles move up out of the controls' way.
+        val up = when {
+            controls -> -dp(150f)
+            skipping -> -dp(80f)
+            else -> 0f
+        }
+        if (subtitle.translationY != up) subtitle.animate().translationY(up).setDuration(250L).start()
+
+        // An open picker follows what changes (subtitles found, a download finished).
+        refreshSheet(svc)
     }
 
     private fun quality(h: Int) = when {
@@ -775,28 +714,34 @@ class CastActivity : Activity() {
         else -> "${h}p"
     }
 
+    private fun speedLabel(speed: Float) = (if (speed == speed.toInt().toFloat()) speed.toInt().toString() else speed.toString()) + "×"
+
     private fun set(v: TextView, text: String) {
         if (v.text?.toString() != text) v.text = text
     }
 
-    private fun clock(ms: Long): String {
-        val total = (ms / 1000).coerceAtLeast(0)
-        val h = total / 3600
-        val m = (total % 3600) / 60
-        val sec = total % 60
-        return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
+    private fun fade(v: View, on: Boolean) {
+        val leaving = v.tag == "leaving"
+        if (on) {
+            if (v.visibility == View.VISIBLE && !leaving) return
+            v.tag = null
+            v.visibility = View.VISIBLE
+            v.animate().cancel()
+            v.animate().alpha(1f).setDuration(150L).start()
+        } else {
+            if (v.visibility != View.VISIBLE || leaving) return
+            v.tag = "leaving"
+            v.animate().cancel()
+            v.animate().alpha(0f).setDuration(250L).withEndAction {
+                if (v.tag == "leaving") {
+                    v.tag = null
+                    v.visibility = View.GONE
+                }
+            }.start()
+        }
     }
 
     private fun flashHint(text: String) {
-        // Beside a list, not over it.
-        (hint.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            val g = Gravity.TOP or (if (subsOpen || queueOpen) Gravity.START else Gravity.END)
-            if (lp.gravity != g) {
-                lp.gravity = g
-                lp.marginStart = dpi(36f)
-                hint.layoutParams = lp
-            }
-        }
         hint.text = text
         hint.animate().cancel()
         hint.alpha = 1f
@@ -804,18 +749,468 @@ class CastActivity : Activity() {
         handler.postDelayed(hideHint, HINT_MS)
     }
 
-    private fun setOsd(on: Boolean) {
-        if (on == osdShown) return
-        osdShown = on
-        osd.animate().cancel()
-        osd.animate().alpha(if (on) 1f else 0f).setDuration(250L).start()
-        // Subtitles move up out of the bar's way.
-        subtitle.animate().translationY(if (on) -dp(120f) else 0f).setDuration(250L).start()
+    // ---------------- the controls ----------------
+
+    private fun setControls(on: Boolean) {
+        if (on) {
+            controlsUntil = SystemClock.elapsedRealtime() + CONTROLS_MS
+            if (!controls) {
+                controls = true
+                skipBarUntil = 0L
+                // They always open on the progress bar.
+                placeRing(timeline)
+                fade(chrome, true)
+            }
+        } else if (controls) {
+            controls = false
+            fade(chrome, false)
+        }
     }
 
-    private fun showOsd() {
-        osdUntil = SystemClock.elapsedRealtime() + OSD_MS
-        setOsd(true)
+    private fun poke() {
+        controlsUntil = SystemClock.elapsedRealtime() + CONTROLS_MS
+    }
+
+    private fun placeRing(v: View) {
+        (ringOn as? Ringable)?.ring = false
+        ringOn = v
+        (v as? Ringable)?.ring = true
+    }
+
+    /** The rows the ring moves between, top to bottom (only what's shown). */
+    private fun rows(): List<List<View>> {
+        fun shown(vararg v: View) = v.filter { it.visibility == View.VISIBLE }
+        return listOf(
+            shown(backBtn, queuePill),
+            shown(prevBtn, back10, playBtn, fwd10, nextBtn),
+            shown(subsPill, soundPill, qualityPill, sleepPill, speedPill),
+            listOf(timeline),
+        )
+    }
+
+    /** Where the ring lands in each row when it arrives from another: Back, Play, the first picker, the bar. */
+    private fun home(row: List<View>): View? = when {
+        row.contains(playBtn) -> playBtn
+        row.contains(backBtn) -> backBtn
+        else -> row.firstOrNull()
+    }
+
+    private fun moveRing(dy: Int, dx: Int) {
+        val rows = rows().filter { it.isNotEmpty() }
+        val cur = ringOn ?: timeline
+        val r = rows.indexOfFirst { it.contains(cur) }.coerceAtLeast(0)
+        if (dy != 0) {
+            val to = rows.getOrNull(r + dy) ?: return
+            home(to)?.let { placeRing(it) }
+        } else {
+            val row = rows[r]
+            val i = row.indexOf(cur)
+            row.getOrNull((i + dx).coerceIn(0, row.size - 1))?.let { placeRing(it) }
+        }
+    }
+
+    private fun activate(v: View) {
+        val svc = service ?: return
+        when (v) {
+            backBtn -> end()
+            queuePill -> openQueue()
+            prevBtn -> svc.playPrevious(show = true)
+            nextBtn -> svc.playNext(show = true)
+            back10 -> { svc.player.seekBy(-10_000L); poke() }
+            fwd10 -> { svc.player.seekBy(10_000L); poke() }
+            playBtn -> { svc.player.toggle(); poke() }
+            subsPill -> openSubtitles()
+            soundPill -> openSound()
+            qualityPill -> openQuality()
+            speedPill -> openSpeed()
+            sleepPill -> openSleep()
+            timeline -> select()
+        }
+    }
+
+    /** OK on the bar: jump now if a skip is waiting, otherwise play / pause. */
+    private fun select() {
+        val svc = service ?: return
+        if (pendingSeekMs != null) {
+            handler.removeCallbacks(applySeek)
+            applySeek.run()
+        } else {
+            svc.player.toggle()
+        }
+        poke()
+    }
+
+    /** How far each press skips: further the longer you go. */
+    private fun step(presses: Int) = when {
+        presses > 30 -> 120_000L
+        presses > 14 -> 60_000L
+        presses > 5 -> 30_000L
+        else -> 10_000L
+    }
+
+    private fun nudge(direction: Int) {
+        val p = service?.player ?: return
+        val s = p.snapshot
+        if (s.durationMs <= 0 && !s.live) return
+        presses++
+        val base = pendingSeekMs ?: s.positionMs
+        var target = (base + direction * step(presses)).coerceAtLeast(0)
+        if (s.durationMs > 0) target = target.coerceAtMost((s.durationMs - 1_000L).coerceAtLeast(0))
+        pendingSeekMs = target
+        handler.removeCallbacks(applySeek)
+        handler.postDelayed(applySeek, SEEK_APPLY_MS)
+        if (controls) poke()
+        update()
+    }
+
+    /** 0: the beginning; 1 – 9: that tenth of the way (the bar shows where, a moment first). */
+    private fun jumpToTenth(n: Int) {
+        val s = service?.player?.snapshot ?: return
+        if (s.live || s.durationMs <= 0) return
+        presses = 0
+        pendingSeekMs = s.durationMs * n / 10
+        handler.removeCallbacks(applySeek)
+        handler.postDelayed(applySeek, SEEK_APPLY_MS)
+        if (controls) poke()
+        if (n == 0) flashHint("From the beginning")
+        update()
+    }
+
+    private fun cancelSkip() {
+        handler.removeCallbacks(applySeek)
+        pendingSeekMs = null
+        presses = 0
+    }
+
+    // ---------------- cards ----------------
+
+    private fun hideCards() {
+        if (cardKind.isEmpty()) return
+        cardKind = ""
+        cardButtons = emptyList()
+        errorCard.visibility = View.GONE
+        fade(upNextCard, false)
+    }
+
+    private fun showError(s: CastPlayer.Snapshot, svc: CastService, upNextIn: Long) {
+        set(errorText, (s.error ?: "Something went wrong.") +
+            if (upNextIn > 0) "\n\nThe next film starts in $upNextIn s." else "")
+        val kind = "error:" + (upNextIn > 0) + ":" + svc.hasNext
+        if (cardKind == kind) return
+        cardKind = kind
+        fade(upNextCard, false)
+        errorRow.removeAllViews()
+        val list = ArrayList<CardButton>()
+        list += button(R.drawable.player_refresh, "Try again", true).apply { tag = "retry" }
+        if (svc.hasNext) list += button(R.drawable.player_next, if (upNextIn > 0) "Next film now" else "Next film", false).apply { tag = "next" }
+        list += button(R.drawable.player_close, "Close", false).apply { tag = "close" }
+        for (b in list) errorRow.addView(b, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dpi(5f); marginEnd = dpi(5f) })
+        setCardButtons(list)
+        errorCard.visibility = View.VISIBLE
+    }
+
+    private fun showUpNext(svc: CastService, upNextIn: Long) {
+        val total = (CastService.UP_NEXT_MS / 1000L).coerceAtLeast(1)
+        set(upNextLabel, "Next in $upNextIn s")
+        set(upNextTitle, svc.advanceTitle)
+        val next = svc.queueItems().firstOrNull { it.request.title.ifEmpty { it.request.site } == svc.advanceTitle }
+        set(upNextSite, next?.request?.site ?: "")
+        if (cardKind != "upnext") {
+            cardKind = "upnext"
+            upNextStartedAt = SystemClock.elapsedRealtime()
+            errorCard.visibility = View.GONE
+            upNextRow.removeAllViews()
+            val play = button(R.drawable.player_play, "Play now", true).apply { tag = "playnow" }
+            val cancel = button(null, "Cancel", false).apply { tag = "cancel" }
+            upNextRow.addView(play, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dpi(8f) })
+            upNextRow.addView(cancel, LinearLayout.LayoutParams(-2, -2))
+            setCardButtons(listOf(play, cancel))
+            fade(upNextCard, true)
+        }
+        upNextLine.fraction = ((SystemClock.elapsedRealtime() - upNextStartedAt) / (total * 1000f)).coerceIn(0f, 1f)
+    }
+
+    private fun setCardButtons(list: List<CardButton>) {
+        cardButtons.forEach { it.ring = false }
+        cardButtons = list
+        cardIndex = 0
+        list.firstOrNull()?.ring = true
+        setControls(false)
+    }
+
+    private fun cardKey(keyCode: Int, event: KeyEvent): Boolean {
+        val svc = service ?: return true
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                cardButtons.getOrNull(cardIndex)?.ring = false
+                cardIndex = (cardIndex + if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) 1 else -1).coerceIn(0, cardButtons.size - 1)
+                cardButtons.getOrNull(cardIndex)?.ring = true
+            }
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                if (event.repeatCount == 0) {
+                    when (cardButtons.getOrNull(cardIndex)?.tag) {
+                        "retry" -> { svc.retry(); hideCards() }
+                        "next" -> svc.playNext(show = true)
+                        "close" -> end()
+                        "playnow" -> svc.advanceNow()
+                        "cancel" -> { svc.cancelUpNext(); hideCards() }
+                    }
+                }
+            }
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> Unit
+            else -> return false
+        }
+        return true
+    }
+
+    // ---------------- the pickers (eTV's side panels) ----------------
+
+    private fun openSheet(kind: String, title: String, note: String = "", hint: String = "OK chooses  ·  Back closes", fill: Sheet.() -> Unit) {
+        sheet?.dismiss()
+        val opener = ringOn
+        val s = Sheet(this, pal, accent, title, note, hint, fill)
+        s.onClose = {
+            if (sheet === s) {
+                sheet = null
+                sheetKind = ""
+            }
+            // Back on the button that opened it, with the controls up for a moment.
+            if (controls) {
+                opener?.let { if (it.visibility == View.VISIBLE) placeRing(it) }
+                poke()
+            }
+        }
+        sheet = s
+        sheetKind = kind
+        sheetSig = sheetSignature(kind)
+        s.show()
+    }
+
+    /** What an open picker shows, in short: when it changes, the picker is built again. */
+    private fun sheetSignature(kind: String): String {
+        val svc = service ?: return ""
+        return when (kind) {
+            "subtitles" -> {
+                val o = svc.online?.takeIf { it.itemId == svc.currentItemId }
+                listOf(svc.subtitleChoiceId(), svc.subtitleDelayMs, svc.subtitleOptions().size, svc.onlineSeq, o?.state).joinToString("|")
+            }
+            "queue" -> svc.queueItems().joinToString("|") { "${it.id}:${it.state}" } + "|" + svc.currentItemId
+            "sound" -> "${svc.player.snapshot.audio}|${svc.player.snapshot.audioChoices}"
+            "quality" -> "${svc.player.snapshot.quality}|${svc.player.snapshot.qualities}"
+            else -> ""
+        }
+    }
+
+    private fun refreshSheet(svc: CastService) {
+        val s = sheet ?: return
+        if (!s.isShowing) return
+        val sig = sheetSignature(sheetKind)
+        if (sig != sheetSig) {
+            sheetSig = sig
+            s.refresh()
+        }
+        if (sheetKind == "sleep") s.setValue("sleep:left", svc.sleepLeftMs()?.let { Timeline.clock(it) } ?: "")
+    }
+
+    private fun sourceName(source: String) = when (source) {
+        "page" -> "From the website"
+        "added" -> "From your phone"
+        "online", "search", "opensubtitles" -> "Found online"
+        "stream" -> "In the video"
+        else -> ""
+    }
+
+    private fun openSubtitles() {
+        val svc = service ?: return
+        // Not looked for online yet: look now (it's what you'd want, opening this).
+        val o0 = svc.online
+        if (svc.player.hasMedia && (o0 == null || o0.itemId != svc.currentItemId || o0.state == CastService.IDLE)) svc.searchOnline()
+        openSheet("subtitles", "Subtitles", hint = "OK chooses  ·  ◀ ▶ on Timing move them  ·  Back closes") {
+            val chosen = svc.subtitleChoiceId()
+            note = svc.player.snapshot.title
+            item("off", "Off", checked = chosen == QueueItem.OFF) {
+                svc.selectSubtitle(QueueItem.OFF)
+                refresh()
+            }
+            for (opt in svc.subtitleOptions()) {
+                item("sub:" + opt.id, opt.label, detail = sourceName(opt.source), checked = opt.id == chosen) {
+                    svc.selectSubtitle(opt.id)
+                    refresh()
+                }
+            }
+            if (chosen != QueueItem.OFF && !svc.streamSubtitlesShown()) {
+                val d = svc.subtitleDelayMs
+                item(
+                    "timing", "Timing", value = if (d == 0L) "As in the file" else "%+.2f s".format(d / 1000.0),
+                    detail = "Words before the people say them: ▶ later. After: ◀ earlier. OK puts it back.",
+                    onStep = { dir ->
+                        svc.moveSubtitles(dir * 250L)
+                        refresh()
+                    },
+                ) {
+                    svc.moveSubtitles(0L)
+                    refresh()
+                }
+            }
+
+            val langs = svc.subtitleLanguages().joinToString(" and ") { SubtitleSearch.language(it).second }
+            group("Found online")
+            val o = svc.online?.takeIf { it.itemId == svc.currentItemId }
+            when (o?.state) {
+                null, CastService.IDLE -> item("search", "Look for subtitles online", detail = "$langs first") { svc.searchOnline() }
+                CastService.SEARCHING -> text(o.message)
+                CastService.DONE -> {
+                    o.match?.let { m -> text("For: ${m.name}" + (if (m.year.isNotEmpty()) " (${m.year})" else "") + "  ·  " + o.message) }
+                    for (r in o.results) {
+                        val sid = o.used[r.id]
+                        val showing = sid != null && sid == chosen
+                        item(
+                            "r:" + r.id, r.label,
+                            detail = when {
+                                o.downloading == r.id -> "Downloading…"
+                                showing -> "Showing"
+                                sid != null -> "Downloaded: OK shows it"
+                                o.failed == r.id -> "Couldn't download: try another"
+                                else -> "OK downloads it and shows it"
+                            },
+                            checked = showing,
+                        ) {
+                            if (o.downloading == null) svc.useOnlineLater(r.id) { label, err ->
+                                if (err != null) flashHint(err) else if (label != null) flashHint("Subtitles: $label")
+                            }
+                            refresh()
+                        }
+                    }
+                    text("Not the right film? In Castify on your phone: Subtitles › Wrong film? Change it.")
+                }
+                else -> {
+                    text(o.message)
+                    if (o.state == CastService.ERROR) item("again", "Try again") { svc.searchOnline() }
+                    else text("In Castify on your phone: Subtitles › Wrong film? Change it, and type its name.")
+                }
+            }
+            text("Languages: $langs (Customise → Cast).")
+            group("From your phone")
+            text("Castify can send a subtitle file (SRT, VTT, ASS) to the TV: Subtitles › From your iPhone.")
+        }
+    }
+
+    private fun openQuality() {
+        val svc = service ?: return
+        openSheet("quality", "Quality") {
+            val s = svc.player.snapshot
+            val qs = s.qualities
+            if (qs.size < 2) {
+                note = if (s.videoHeight > 0) "This video comes in one quality: ${quality(s.videoHeight)}." else "This video comes in one quality."
+                return@openSheet
+            }
+            note = "Automatic follows the connection. A chosen quality stays for the next films too."
+            item("q:0", "Automatic", detail = if (s.quality == 0 && s.videoHeight > 0) "Now ${quality(s.videoHeight)}" else "Follows the connection", checked = s.quality == 0) {
+                svc.setQuality(0)
+                flashHint("Quality: automatic")
+                dismiss()
+            }
+            for (h in qs) {
+                item("q:$h", quality(h), detail = if (h == s.videoHeight && s.quality != 0) "Playing" else "", checked = s.quality == h) {
+                    svc.setQuality(h)
+                    flashHint("Quality: ${quality(h)}")
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private fun openSound() {
+        val svc = service ?: return
+        openSheet("sound", "Sound") {
+            val tracks = svc.player.audioTracks()
+            if (tracks.size < 2) {
+                note = "This video has one sound track."
+                return@openSheet
+            }
+            val now = svc.player.audioSelected()
+            tracks.forEachIndexed { i, label ->
+                item("a:$i", label, checked = i == now) {
+                    svc.player.selectAudio(i)
+                    flashHint("Sound: $label")
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private fun openSpeed() {
+        val svc = service ?: return
+        openSheet("speed", "Playback speed") {
+            val now = svc.player.speed
+            for (rate in SPEEDS) {
+                item("speed:$rate", speedLabel(rate), detail = if (rate == 1f) "Normal" else "", checked = rate == now) {
+                    svc.player.setSpeed(rate)
+                    flashHint("Speed: ${speedLabel(rate)}")
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private fun openSleep() {
+        val svc = service ?: return
+        openSheet("sleep", "Sleep timer", note = "Pauses the film and lets the TV go to sleep. In the last minute, OK gives 15 more.") {
+            val left = svc.sleepLeftMs()
+            if (left != null) item("sleep:left", "Time left", value = Timeline.clock(left), checked = true) {}
+            item("sleep:off", "Off", checked = svc.sleep == CastService.Sleep.OFF) {
+                svc.setSleep(0)
+                flashHint("Sleep timer off")
+                dismiss()
+            }
+            item("sleep:end", "At the end of this film", checked = svc.sleep == CastService.Sleep.END_OF_FILM) {
+                svc.sleepAtEndOfFilm()
+                flashHint("The sleep timer stops after this film")
+                dismiss()
+            }
+            val fmt = DateFormat.getTimeInstance(DateFormat.SHORT)
+            for (min in SLEEP_MINUTES) {
+                val at = fmt.format(Date(System.currentTimeMillis() + min * 60_000L))
+                val name = if (min < 60) "In $min minutes" else if (min == 60) "In 1 hour" else if (min == 90) "In 1½ hours" else "In 2 hours"
+                item("sleep:$min", name, detail = "Pauses at $at") {
+                    svc.setSleep(min)
+                    flashHint("Sleep timer: pauses at $at")
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private fun openQueue() {
+        val svc = service ?: return
+        openSheet("queue", "Queue", hint = "OK plays a film  ·  Back closes") {
+            val items = svc.queueItems()
+            if (items.isEmpty()) {
+                note = "Nothing in the queue. In Castify on your phone, “＋ Queue” adds a film."
+            } else {
+                note = "Add films from Castify on your phone (“＋ Queue”)."
+            }
+            val autoplay = Cast.prefs(this@CastActivity).getBoolean(CastService.KEY_AUTOPLAY, true)
+            item("autoplay", "Play the queue", detail = if (autoplay) "The next film starts by itself" else "One film at a time", toggle = autoplay) {
+                Cast.prefs(this@CastActivity).edit().putBoolean(CastService.KEY_AUTOPLAY, !autoplay).apply()
+                refresh()
+            }
+            if (items.isNotEmpty()) group("Films")
+            items.forEachIndexed { i, it ->
+                val current = it.id == svc.currentItemId
+                val state = when {
+                    current -> "Playing"
+                    it.state == QueueItem.State.FAILED -> "Didn't play: send it again from your phone"
+                    it.state == QueueItem.State.PLAYED -> "Watched"
+                    else -> "Up next"
+                }
+                item("film:${it.id}", "${i + 1}.  " + it.request.title.ifEmpty { it.request.site },
+                    detail = listOf(it.request.site, state).filter { s -> s.isNotEmpty() }.joinToString("  ·  "), checked = current) {
+                    if (!current || !svc.player.hasMedia) svc.playItem(it, show = true)
+                    dismiss()
+                }
+            }
+        }
     }
 
     // ---------------- the remote ----------------
@@ -826,140 +1221,260 @@ class CastActivity : Activity() {
         finish()
     }
 
-    /** Left / Right: steps grow while the key is held, and the jump happens once you let go. */
-    private fun seekStep(forward: Boolean, repeat: Int) {
-        val p = service?.player ?: return
-        val s = p.snapshot
-        val step = when {
-            repeat >= 12 -> 60_000L
-            repeat >= 4 -> 30_000L
-            else -> 10_000L
-        }
-        val base = pendingSeekMs ?: s.positionMs
-        var target = base + if (forward) step else -step
-        target = target.coerceAtLeast(0)
-        if (s.durationMs > 0) target = target.coerceAtMost((s.durationMs - 1_000L).coerceAtLeast(0))
-        pendingSeekMs = target
-        showOsd()
-        handler.removeCallbacks(applySeek)
-        handler.postDelayed(applySeek, SEEK_APPLY_MS)
-    }
-
-    private fun jumpTo(ms: Long) {
-        handler.removeCallbacks(applySeek)
-        pendingSeekMs = null
-        service?.player?.seekTo(ms)
-        showOsd()
-    }
-
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         val svc = service ?: return super.onKeyDown(keyCode, event)
-        if (queueOpen) return queueKey(keyCode) || super.onKeyDown(keyCode, event)
-        if (subsOpen) return subtitlesKey(keyCode, event) || super.onKeyDown(keyCode, event)
         val p = svc.player
         val s = p.snapshot
-        val error = s.state == CastPlayer.State.ERROR
-        val upNext = svc.advanceAt > 0L
+        val first = event.repeatCount == 0
+
+        // The sleep timer's last minute: OK keeps watching.
+        if (sleepNote.visibility == View.VISIBLE && first &&
+            (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+        ) {
+            if (svc.sleep == CastService.Sleep.AT) {
+                svc.extendSleep(15)
+                flashHint("OK, 15 more minutes")
+            } else {
+                svc.setSleep(0)
+                flashHint("Sleep timer off")
+            }
+            return true
+        }
+
+        // An error, or what's next: its buttons.
+        if (cardKind.isNotEmpty() && cardKey(keyCode, event)) return true
+
+        // Keys that do the same everywhere.
         when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> {
-                if (event.repeatCount == 0) {
-                    when {
-                        error -> svc.retry()
-                        upNext && s.state == CastPlayer.State.ENDED -> svc.advanceNow()
-                        else -> p.toggle()
-                    }
-                    showOsd()
+                if (first) {
+                    p.toggle()
+                    setControls(true)
                 }
                 return true
             }
-            KeyEvent.KEYCODE_MEDIA_PLAY -> { p.play(); showOsd(); return true }
-            KeyEvent.KEYCODE_MEDIA_PAUSE -> { p.pause(); showOsd(); return true }
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                seekStep(false, event.repeatCount)
-                return true
-            }
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                seekStep(true, event.repeatCount)
-                return true
-            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> { p.play(); setControls(true); return true }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> { p.pause(); setControls(true); return true }
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { nudge(+1); return true }
+            KeyEvent.KEYCODE_MEDIA_REWIND -> { nudge(-1); return true }
             KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> {
-                jumpTo((pendingSeekMs ?: s.positionMs) + PAGE_MS); return true
+                cancelSkip()
+                p.seekTo(s.positionMs + PAGE_MS)
+                flashHint("5 minutes on")
+                return true
             }
             KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
-                jumpTo(((pendingSeekMs ?: s.positionMs) - PAGE_MS).coerceAtLeast(0)); return true
+                cancelSkip()
+                p.seekTo((s.positionMs - PAGE_MS).coerceAtLeast(0))
+                flashHint("5 minutes back")
+                return true
             }
             // The queue's next / previous film (without a queue: half a minute).
             KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                if (event.repeatCount == 0 && !svc.playNext(show = true)) jumpTo((pendingSeekMs ?: s.positionMs) + 30_000L)
+                if (first && !svc.playNext(show = true)) p.seekBy(30_000L)
                 return true
             }
             KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-                if (event.repeatCount == 0) {
+                if (first) {
                     when {
                         // Part-way in: back to the start of this film first.
-                        svc.hasPrevious && s.positionMs > 10_000L -> jumpTo(0)
+                        svc.hasPrevious && s.positionMs > 10_000L -> p.seekTo(0)
                         svc.playPrevious(show = true) -> Unit
-                        else -> jumpTo(((pendingSeekMs ?: s.positionMs) - 30_000L).coerceAtLeast(0))
+                        else -> p.seekBy(-30_000L)
                     }
                 }
                 return true
             }
-            KeyEvent.KEYCODE_0 -> {
-                if (!s.live) {
-                    jumpTo(0)
-                    flashHint("From the beginning")
-                }
+            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> {
+                if (first) jumpToTenth(keyCode - KeyEvent.KEYCODE_0)
                 return true
             }
-            in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> {
-                if (s.durationMs > 0 && !s.live) {
-                    val tenth = keyCode - KeyEvent.KEYCODE_0
-                    jumpTo(s.durationMs * tenth / 10)
-                }
-                return true
-            }
-            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_INFO -> {
-                showOsd(); return true
-            }
-            KeyEvent.KEYCODE_PROG_YELLOW, KeyEvent.KEYCODE_CAPTIONS -> {
-                if (event.repeatCount == 0) openSubtitles()
-                return true
-            }
-            KeyEvent.KEYCODE_PROG_GREEN -> {
-                if (event.repeatCount == 0) flashHint(svc.cycleQuality())
-                return true
-            }
-            KeyEvent.KEYCODE_PROG_RED -> {
-                if (event.repeatCount == 0) openQueue()
-                return true
-            }
-            KeyEvent.KEYCODE_PROG_BLUE, KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK -> {
-                if (event.repeatCount == 0) flashHint(p.cycleAudio())
-                return true
-            }
+            KeyEvent.KEYCODE_PROG_YELLOW, KeyEvent.KEYCODE_CAPTIONS -> { if (first) openSubtitles(); return true }
+            KeyEvent.KEYCODE_PROG_GREEN -> { if (first) openQuality(); return true }
+            KeyEvent.KEYCODE_PROG_RED -> { if (first) openQueue(); return true }
+            KeyEvent.KEYCODE_PROG_BLUE, KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK -> { if (first) openSound(); return true }
             KeyEvent.KEYCODE_MEDIA_STOP -> { end(); return true }
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                if (first) back()
+                return true
+            }
         }
-        return super.onKeyDown(keyCode, event)
+
+        // Nothing to control yet (loading, finished): OK and the arrows wait.
+        val calm = s.state == CastPlayer.State.LOADING || s.state == CastPlayer.State.ENDED
+        if (calm) return super.onKeyDown(keyCode, event)
+
+        if (!controls) {
+            // Just the film: ◀ ▶ skip at once, OK pauses and shows the controls, ▲ ▼ show them.
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> { nudge(-1); return true }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> { nudge(+1); return true }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    if (first) {
+                        if (pendingSeekMs != null) select() else {
+                            p.toggle()
+                            setControls(true)
+                        }
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_MENU -> {
+                    setControls(true)
+                    return true
+                }
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
+        // The controls are up: the ring moves; on the bar, ◀ ▶ skip.
+        poke()
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> moveRing(-1, 0)
+            KeyEvent.KEYCODE_DPAD_DOWN -> moveRing(+1, 0)
+            KeyEvent.KEYCODE_DPAD_LEFT -> if (ringOn === timeline) nudge(-1) else moveRing(0, -1)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> if (ringOn === timeline) nudge(+1) else moveRing(0, +1)
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                if (first) activate(ringOn ?: timeline)
+            }
+            KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_MENU -> setControls(false)
+            else -> return super.onKeyDown(keyCode, event)
+        }
+        return true
+    }
+
+    /** Back takes away one thing at a time: a skip not yet made, the controls, and then the film. */
+    private fun back() {
+        when {
+            cardKind == "upnext" -> {
+                service?.cancelUpNext()
+                hideCards()
+            }
+            controls -> {
+                cancelSkip()
+                setControls(false)
+            }
+            pendingSeekMs != null -> {
+                cancelSkip()
+                skipBarUntil = 0L
+            }
+            skipBar.visibility == View.VISIBLE -> skipBarUntil = 0L
+            else -> end()
+        }
+        update()
     }
 
     @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (queueOpen) {
-            closeQueue()
-            return
+    override fun onBackPressed() = back()
+
+    // ---------------- for the screenshots ----------------
+
+    /**
+     * How the screen looks over a film, without a player (CastShots draws it): "controls",
+     * "skip", "error", "upnext" or "loading". Never used on the TV.
+     */
+    internal fun preview(kind: String) {
+        handler.removeCallbacksAndMessages(null)
+        // A stand-in for the picture: dusk over the sea.
+        videoBox.background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(0xFF2B3A55.toInt(), 0xFF8A5A6B.toInt(), 0xFFD9A066.toInt(), 0xFF1E3B4F.toInt()),
+        )
+        room.visibility = View.GONE
+        set(titleView, "The Odyssey (2026)")
+        set(subView, "streamimdb.ru  ·  Next: Dune: Part Three")
+        queuePill.label = "Queue · 3"
+        subsPill.label = "Arabic 1"
+        soundPill.label = "Sound · English"
+        qualityPill.label = "Quality · Auto (1080p)"
+        speedPill.label = "1×"
+        sleepPill.label = "Sleep timer"
+        playBtn.setIcon(R.drawable.player_pause)
+        val dur = 2 * 3600_000L + 41 * 60_000L
+        when (kind) {
+            "controls" -> {
+                chrome.visibility = View.VISIBLE
+                chrome.alpha = 1f
+                controls = true
+                timeline.set(48 * 60_000L, dur, 55 * 60_000L, null, false)
+                placeRing(timeline)
+                subtitle.text = "— Where are you going?\n— Home. Wherever that is now."
+                subtitle.visibility = View.VISIBLE
+                subtitle.translationY = -dp(150f)
+            }
+            "controls-up" -> {
+                chrome.visibility = View.VISIBLE
+                chrome.alpha = 1f
+                controls = true
+                timeline.set(48 * 60_000L, dur, 55 * 60_000L, null, false)
+                placeRing(playBtn)
+            }
+            "pickers" -> {
+                chrome.visibility = View.VISIBLE
+                chrome.alpha = 1f
+                controls = true
+                sleepPill.label = "24:51"
+                sleepPill.active = true
+                timeline.set(48 * 60_000L, dur, 55 * 60_000L, null, false)
+                placeRing(subsPill)
+            }
+            "skip" -> {
+                skipBar.visibility = View.VISIBLE
+                skipBar.alpha = 1f
+                skipLine.set(48 * 60_000L, dur, 55 * 60_000L, 52 * 60_000L + 30_000L, false)
+                subtitle.text = "I'll wait for you by the harbour."
+                subtitle.visibility = View.VISIBLE
+                subtitle.translationY = -dp(80f)
+            }
+            "seek" -> {
+                chrome.visibility = View.VISIBLE
+                chrome.alpha = 1f
+                controls = true
+                timeline.set(48 * 60_000L, dur, 55 * 60_000L, 63 * 60_000L, false)
+                placeRing(timeline)
+            }
+            "error" -> {
+                room.visibility = View.VISIBLE
+                door.visibility = View.GONE
+                errorText.text = "The video's link has expired (the website's links only last a while). " +
+                    "Send it again from Castify on your phone: it carries on from 48:12.\n\nThe next film starts in 8 s."
+                errorRow.removeAllViews()
+                val list = listOf(
+                    button(R.drawable.player_refresh, "Try again", true),
+                    button(R.drawable.player_next, "Next film now", false),
+                    button(R.drawable.player_close, "Close", false),
+                )
+                for (b in list) errorRow.addView(b, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dpi(5f); marginEnd = dpi(5f) })
+                list[0].ring = true
+                errorCard.visibility = View.VISIBLE
+            }
+            "upnext" -> {
+                upNextLabel.text = "Next in 4 s"
+                upNextTitle.text = "Dune: Part Three"
+                upNextSite.text = "fmovies.example"
+                upNextLine.fraction = 0.35f
+                upNextRow.removeAllViews()
+                val play = button(R.drawable.player_play, "Play now", true).apply { ring = true }
+                upNextRow.addView(play, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dpi(8f) })
+                upNextRow.addView(button(null, "Cancel", false), LinearLayout.LayoutParams(-2, -2))
+                upNextCard.visibility = View.VISIBLE
+                upNextCard.alpha = 1f
+            }
+            "loading" -> {
+                room.visibility = View.VISIBLE
+                door.visibility = View.VISIBLE
+                doorTop.text = "streamimdb.ru"
+                doorBig.text = "The Odyssey (2026)"
+                doorNote.text = "Getting the video ready…"
+            }
+            "sleep" -> {
+                sleepNote.text = "The sleep timer pauses the film in 0:42  ·  OK: 15 more minutes"
+                sleepNote.visibility = View.VISIBLE
+            }
         }
-        if (subsOpen) {
-            closeSubtitles()
-            return
-        }
-        val s = service?.player?.snapshot
-        // The bar first, then the film.
-        if (osdShown && s?.state == CastPlayer.State.PLAYING && pendingSeekMs == null) {
-            osdUntil = 0L
-            setOsd(false)
-        } else {
-            end()
+        if (kind != "controls" && kind != "skip") hint.alpha = 0f
+        if (kind == "controls") {
+            hint.text = "Subtitles: Arabic 1"
+            hint.alpha = 1f
         }
     }
 }

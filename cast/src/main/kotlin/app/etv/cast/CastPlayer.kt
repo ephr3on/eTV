@@ -135,6 +135,7 @@ class CastPlayer(private val context: Context) {
         resumedFromMs = resumedFrom
         qualityApplied = false
         embeddedOff = true
+        speed = 1f
         seq++
         build(req, req.mime, startMs, playWhenReady)
     }
@@ -397,6 +398,32 @@ class CastPlayer(private val context: Context) {
         }
         p.trackSelectionParameters = b.build()
         qualityApplied = have.isNotEmpty()
+    }
+
+    /** The video's sound tracks (languages, commentary): their names, in order. */
+    fun audioTracks(): List<String> = choices(C.TRACK_TYPE_AUDIO).map { it.label }
+
+    /** The sound track playing (an index into [audioTracks]), or -1. */
+    fun audioSelected(): Int = choices(C.TRACK_TYPE_AUDIO).indexOfFirst { it.group.isSelected }
+
+    /** Plays sound track number [index]. */
+    fun selectAudio(index: Int) {
+        val p = player ?: return
+        val pick = choices(C.TRACK_TYPE_AUDIO).getOrNull(index) ?: return
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(pick.group.mediaTrackGroup, (0 until pick.group.length).toList()))
+            .build()
+        changed()
+    }
+
+    /** How fast it plays (1: normal). Each new film starts at normal speed. */
+    var speed = 1f
+        private set
+
+    fun setSpeed(value: Float) {
+        speed = value.coerceIn(0.25f, 3f)
+        player?.setPlaybackSpeed(speed)
+        changed()
     }
 
     /** The next sound track (languages, commentary), when the video has more than one. */

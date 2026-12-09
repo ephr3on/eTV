@@ -194,6 +194,12 @@ class CastService : Service() {
         handler.postDelayed(advance, delayMs)
     }
 
+    /** The up-next countdown: not now (the film stays finished on the screen). */
+    fun cancelUpNext() {
+        cancelAdvance()
+        player.refresh()
+    }
+
     /** The up-next countdown: go now. */
     fun advanceNow() {
         if (advanceAt > 0L) {
@@ -338,7 +344,11 @@ class CastService : Service() {
             queue.finished()
             saveQueue()
             val next = queue.nextToPlay()
-            if (next != null && autoplay()) {
+            if (sleep == Sleep.END_OF_FILM) {
+                // The sleep timer said: this film, then nothing.
+                sleep = Sleep.OFF
+                notice("Sleep timer: that was the last one")
+            } else if (next != null && autoplay()) {
                 // A few seconds to see what's next (and press OK, or Back to stop).
                 scheduleAdvance(next, if (screenVisible) UP_NEXT_MS else 1_500L)
             } else {
@@ -366,6 +376,56 @@ class CastService : Service() {
             if (player.snapshot.state == CastPlayer.State.PLAYING) savePosition()
             handler.postDelayed(this, SAVE_EVERY_MS)
         }
+    }
+
+    // ---------------- the sleep timer ----------------
+
+    /** Off, at the end of this film, or at a time ([sleepAtMs], elapsedRealtime). */
+    enum class Sleep { OFF, END_OF_FILM, AT }
+
+    @Volatile var sleep = Sleep.OFF
+        private set
+    @Volatile var sleepAtMs = 0L
+        private set
+
+    private val sleeper = Runnable { fallAsleep() }
+
+    /** In [minutes] (0: off). */
+    fun setSleep(minutes: Int) {
+        handler.removeCallbacks(sleeper)
+        if (minutes <= 0) {
+            sleep = Sleep.OFF
+            sleepAtMs = 0L
+            return
+        }
+        sleep = Sleep.AT
+        sleepAtMs = SystemClock.elapsedRealtime() + minutes * 60_000L
+        handler.postAtTime(sleeper, SystemClock.uptimeMillis() + minutes * 60_000L)
+    }
+
+    fun sleepAtEndOfFilm() {
+        handler.removeCallbacks(sleeper)
+        sleep = Sleep.END_OF_FILM
+        sleepAtMs = 0L
+    }
+
+    /** What's left on the sleep timer (ms), or null when it isn't counting down. */
+    fun sleepLeftMs(): Long? = if (sleep == Sleep.AT) (sleepAtMs - SystemClock.elapsedRealtime()).coerceAtLeast(0) else null
+
+    /** "15 more minutes", from the warning in the last minute. */
+    fun extendSleep(minutes: Int = 15) {
+        val left = sleepLeftMs() ?: return
+        setSleep(((left + minutes * 60_000L) / 60_000L).toInt().coerceAtLeast(1))
+    }
+
+    /** The timer is up: pause (where it got to is kept), and let the TV go to sleep. */
+    private fun fallAsleep() {
+        handler.removeCallbacks(sleeper)
+        sleep = Sleep.OFF
+        sleepAtMs = 0L
+        if (player.playing) player.pause()
+        savePosition()
+        notice("Sleep timer: paused. OK plays on")
     }
 
     // ---------------- quality ----------------
