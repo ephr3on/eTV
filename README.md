@@ -256,7 +256,8 @@ screen saver may come on.
   through Stremio's free OpenSubtitles service. **Your languages** (up to three, in order; Arabic and English
   to start with) are set on the TV (Yellow → Settings → Languages) or in Castify, and with **Show by
   themselves** on, the first of them the film has shows by itself: the website's, or the best one found
-  online. The panel lists yours first; the rest are under "Other languages". If the website's title doesn't
+  online. A language you add while a film plays shows at once. The panel lists yours first; every other
+  language found is under "Other languages". If the website's title doesn't
   say which film it is, type its name in Castify on the phone. SubRip, WebVTT and ASS, in any text encoding
   (old Arabic, Cyrillic and other files read right), and their timing can be moved while the film plays.
   Subtitles inside the stream work too.

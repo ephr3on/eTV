@@ -261,24 +261,27 @@ object SubtitleSearch {
             raw += Raw(s.optString("id").ifEmpty { url }, url, code, name, i)
         }
         val wanted = preferred.map { it.lowercase(Locale.ROOT) }
-        val chosen = raw.filter { it.code in wanted }
-        // None in the chosen languages: show what there is, rather than nothing.
-        val list = (if (chosen.isNotEmpty()) chosen else raw)
-            .sortedWith(compareBy<Raw>({ wanted.indexOf(it.code).let { i -> if (i < 0) 99 else i } }, { it.index }))
+        // Yours first (in your order), then every other language: a language you add later is
+        // there at once, without looking again.
+        val list = raw.sortedWith(compareBy<Raw>({ wanted.indexOf(it.code).let { i -> if (i < 0) 99 else i } }, { it.index }))
         val counts = HashMap<String, Int>()
         val out = ArrayList<OnlineSub>()
+        var others = 0
         for (r in list) {
             val n = (counts[r.code] ?: 0) + 1
-            if (n > MAX_PER_LANGUAGE) continue
+            val mine = r.code in wanted
+            if (n > (if (mine) MAX_PER_LANGUAGE else MAX_PER_OTHER)) continue
+            if (!mine && others >= MAX_OTHERS) continue
             counts[r.code] = n
+            if (!mine) others++
             out += OnlineSub(r.id, r.url, r.code, r.name, n)
         }
-        // Other languages only: a short list, not hundreds.
-        return if (chosen.isEmpty()) out.take(MAX_OTHERS) else out
+        return out
     }
 
     private const val MAX_PER_LANGUAGE = 8
-    private const val MAX_OTHERS = 24
+    private const val MAX_PER_OTHER = 4
+    private const val MAX_OTHERS = 60
 
     // ---------------- asking ----------------
 

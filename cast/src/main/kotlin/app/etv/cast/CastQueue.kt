@@ -24,6 +24,8 @@ class QueueItem(val id: Long, var request: CastRequest) {
     var subtitleDelayMs = 0L
     /** The subtitles chosen for this film: a [SavedSub.id], [OFF], or null (the first one). */
     var subtitleChoice: String? = null
+    /** The subtitles showing were put on by themselves (your languages), not chosen by you. */
+    var subtitleAuto = false
 
     companion object {
         const val OFF = "off"

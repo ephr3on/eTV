@@ -87,8 +87,9 @@ class SubtitleSearchTest {
             {"id":"6","url":"https://s/1","lang":"eng"}
         ]}"""
         val s = SubtitleSearch.parseSubtitles(json, listOf("ar", "en"))
-        assertEquals(listOf("Arabic 1", "Arabic 2", "English 1", "English 2"), s.map { it.label })
-        assertEquals(listOf("3", "5", "1", "4"), s.map { it.id })
+        // Yours first, in your order; then the others (a language added later is there at once).
+        assertEquals(listOf("Arabic 1", "Arabic 2", "English 1", "English 2", "French 1"), s.map { it.label })
+        assertEquals(listOf("3", "5", "1", "4", "2"), s.map { it.id })
         // None in the chosen languages: whatever there is.
         val other = SubtitleSearch.parseSubtitles(json, listOf("de"))
         assertTrue(other.isNotEmpty())

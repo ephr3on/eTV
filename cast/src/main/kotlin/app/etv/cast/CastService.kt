@@ -687,9 +687,10 @@ class CastService : Service() {
 
     fun subtitleLabel(): String = subtitleOptions().firstOrNull { it.id == subtitleChoiceId() }?.label ?: ""
 
-    fun selectSubtitle(id: String) {
+    fun selectSubtitle(id: String, auto: Boolean = false) {
         val item = queue.current ?: return
         item.subtitleChoice = id
+        item.subtitleAuto = auto
         applySubtitleChoice(item)
         player.refresh()
         saveQueue()
@@ -828,6 +829,8 @@ class CastService : Service() {
         val used = HashMap<String, String>()
         /** Its name matched the film exactly (for telling you about it unasked). */
         var sure = false
+        /** A language you just added: shown as soon as it's found. */
+        var pendingLanguage: String? = null
     }
 
     @Volatile var online: Online? = null
@@ -938,6 +941,19 @@ class CastService : Service() {
                 o.message = "${r.subtitles.size} found"
             }
         }
+        // A language you just added, looked for again: it shows now.
+        o.pendingLanguage?.let { lang ->
+            o.pendingLanguage = null
+            if (item0()?.id == o.itemId) {
+                val sub = r.subtitles.firstOrNull { it.language == lang }
+                if (sub != null) {
+                    useOnlineLater(sub.id, auto = true) { label, _ -> if (label != null) notice("${sub.languageName} subtitles") }
+                } else {
+                    notice("No ${SubtitleSearch.language(lang).second} subtitles for this film yet")
+                }
+                return
+            }
+        }
         // Found by itself, for a film with nothing showing: in your language, it shows by itself
         // ("Show by themselves" in the subtitle settings); otherwise the TV says so once.
         val item = queue.current
@@ -946,7 +962,7 @@ class CastService : Service() {
         ) {
             val best = chosenLanguages().firstNotNullOfOrNull { l -> r.subtitles.firstOrNull { it.language == l } }
             if (best != null && autoSubtitles() && item.subtitleChoice == null) {
-                useOnlineLater(best.id) { label, _ -> if (label != null) notice("${best.languageName} subtitles · Yellow to change") }
+                useOnlineLater(best.id, auto = true) { label, _ -> if (label != null) notice("${best.languageName} subtitles · Yellow to change") }
             } else if (best != null) {
                 notice("${best.languageName} subtitles found · Yellow")
             }
@@ -973,7 +989,7 @@ class CastService : Service() {
      * Downloads one of the subtitles found online and shows it (again, if it was downloaded
      * before). Worker thread (it waits for the download); returns its name.
      */
-    fun useOnline(id: String): String {
+    fun useOnline(id: String, auto: Boolean = false): String {
         class Job(val o: Online, val item: QueueItem, val sub: OnlineSub)
         var shown: String? = null
         val job = onMain {
@@ -984,7 +1000,7 @@ class CastService : Service() {
                 ?: throw IllegalArgumentException("That one isn't in the list any more: look again.")
             val had = o.used[id]?.takeIf { sid -> item.subtitles.any { it.id == sid } }
             if (had != null) {
-                selectSubtitle(had)
+                selectSubtitle(had, auto)
                 shown = sub.label
                 onlineChanged()
                 null
@@ -1011,6 +1027,7 @@ class CastService : Service() {
                 job.o.used[id] = saved.id
                 job.item.subtitles += saved
                 job.item.subtitleChoice = saved.id
+                job.item.subtitleAuto = auto
                 job.item.subtitleDelayMs = 0L
                 if (queue.currentId == job.item.id) loadTracks(job.item)
                 saveQueue()
@@ -1028,10 +1045,10 @@ class CastService : Service() {
     }
 
     /** For the TV's list: [useOnline] without waiting. [done] gets null, or what went wrong (main thread). */
-    fun useOnlineLater(id: String, done: (String?, String?) -> Unit) {
+    fun useOnlineLater(id: String, auto: Boolean = false, done: (String?, String?) -> Unit) {
         searcher.execute {
             val r = try {
-                Result.success(useOnline(id))
+                Result.success(useOnline(id, auto))
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -1222,6 +1239,7 @@ class CastService : Service() {
 
     /** {"languages": ["ar","en"], "auto": true, "look": {"size": 2}, "way": "etv"}: any of them. */
     fun setPrefs(o: JSONObject) {
+        val before = chosenLanguages()
         val e = castPrefs().edit()
         o.optJSONArray("languages")?.let { arr ->
             val list = (0 until arr.length()).map { arr.optString(it).trim().lowercase(Locale.ROOT) }
@@ -1239,8 +1257,44 @@ class CastService : Service() {
         e.commit()
         prefsSeq++
         bump()
-        // A new first language: the subtitles shown by themselves follow it.
+        if (o.has("languages")) {
+            val added = chosenLanguages().filter { it !in before }
+            if (added.isNotEmpty()) showLanguage(added.last())
+        }
+        // The subtitles shown by themselves follow your languages.
         if (o.has("languages") || o.has("auto")) queue.current?.let { if (it.subtitleChoice == null) player.refresh() }
+    }
+
+    private fun item0(): QueueItem? = queue.current?.takeIf { player.hasMedia && other == null }
+
+    /**
+     * A language you just added: its subtitles show now (the film's own, or the best found online;
+     * looked for again if the list didn't have it). Main thread.
+     */
+    fun showLanguage(lang: String) {
+        val item = item0() ?: return
+        // The film's own (from the website, or sent from the phone).
+        if (tracksFor == item.id) {
+            tracks.firstOrNull { SubtitleSearch.code(it.language) == lang }?.let { t ->
+                selectSubtitle(t.id, auto = true)
+                notice("${SubtitleSearch.language(lang).second} subtitles")
+                return
+            }
+        }
+        val o = online?.takeIf { it.itemId == item.id }
+        val found = o?.results?.firstOrNull { it.language == lang }
+        when {
+            found != null -> useOnlineLater(found.id, auto = true) { label, _ ->
+                if (label != null) notice("${found.languageName} subtitles")
+            }
+            o != null && o.state == SEARCHING -> o.pendingLanguage = lang
+            o != null && o.match != null -> {
+                // Looked for before your new language was one of yours: look again, for the same film.
+                val again = searchOnline(o.query?.takeIf { o.typed }, o.match)
+                again?.pendingLanguage = lang
+            }
+            else -> searchOnline()?.pendingLanguage = lang
+        }
     }
 
     /** The TV, as Castify finds it: its address, and the ways it plays. */

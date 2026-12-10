@@ -1081,8 +1081,7 @@ class CastActivity : Activity() {
                 refresh()
             }
             for (opt in svc.subtitleOptions()) {
-                val lang = SubtitleSearch.code(opt.language)?.let(::languageName)
-                item("sub:" + opt.id, lang?.takeIf { opt.source == "online" } ?: opt.label, value = sourceName(opt.source), checked = opt.id == chosen) {
+                item("sub:" + opt.id, opt.label, value = sourceName(opt.source), checked = opt.id == chosen) {
                     svc.selectSubtitle(opt.id)
                     refresh()
                 }
@@ -1108,7 +1107,8 @@ class CastActivity : Activity() {
                 null, CastService.IDLE -> item("search", "Look online") { svc.searchOnline() }
                 CastService.SEARCHING -> text("Looking…")
                 CastService.DONE -> {
-                    val (yours, rest) = o.results.partition { it.language in mine }
+                    val (mineFound, rest) = o.results.partition { it.language in mine }
+                    val yours = mineFound.sortedBy { mine.indexOf(it.language) }
                     for (r in yours.take(8)) onlineRow(svc, o, r, chosen)
                     if (yours.isEmpty()) text("None in " + mine.joinToString(" or ") { languageName(it) }.ifEmpty { "your languages" })
                     if (rest.isNotEmpty()) item("more", "Other languages", value = rest.size.toString(), opens = true) { openOtherLanguages() }
@@ -1132,7 +1132,7 @@ class CastActivity : Activity() {
     private fun Sheet.onlineRow(svc: CastService, o: CastService.Online, r: OnlineSub, chosen: String) {
         val sid = o.used[r.id]
         item(
-            "r:" + r.id, r.languageName, detail = r.label.takeIf { it != r.languageName }.orEmpty().take(60),
+            "r:" + r.id, r.label,
             value = when {
                 o.downloading == r.id -> "…"
                 o.failed == r.id -> "!"
@@ -1141,7 +1141,7 @@ class CastActivity : Activity() {
             checked = sid != null && sid == chosen,
         ) {
             if (o.downloading == null) svc.useOnlineLater(r.id) { label, err ->
-                if (err != null) flashHint(err) else if (label != null) flashHint(r.languageName)
+                if (err != null) flashHint(err) else if (label != null) flashHint(r.label)
             }
             refresh()
         }
@@ -1550,8 +1550,9 @@ class CastActivity : Activity() {
                     item("sub:2", "English", value = "website", checked = false) {}
                     item("timing", "Timing", value = "‹  0 s  ›", onStep = {}) {}
                     group("Online · The Odyssey (2026)")
-                    item("r:1", "Arabic", detail = "The.Odyssey.2026.1080p.WEB-DL", checked = false) {}
-                    item("r:2", "English", detail = "The.Odyssey.2026.WEBRip.x264", checked = false) {}
+                    item("r:1", "Arabic 2", checked = false) {}
+                    item("r:2", "English 1", checked = false) {}
+                    item("r:3", "English 2", checked = false) {}
                     item("more", "Other languages", value = "14", opens = true) {}
                     group("Settings")
                     item("langs", "Languages", value = "Arabic, English", opens = true) {}
