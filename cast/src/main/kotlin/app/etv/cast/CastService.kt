@@ -49,6 +49,8 @@ import java.util.concurrent.TimeUnit
  *   `POST /stop`: for the phone's remote, when it's awake.
  * - The remote's media keys and Now playing on the home screen work through the media session.
  * - The athan pauses it (ACTION_HOLD) and it carries on afterwards (ACTION_RELEASE), like AirPlay.
+ * - A web page whose own player plays the film ("type": "page", for players that scramble their
+ *   video): eTV opens it full screen in a web view ([PagePlayer]); everything else works the same.
  *
  * Runs in a process of its own (":cast", with eTV's player screen), apart from the home screen.
  */
@@ -108,7 +110,8 @@ class CastService : Service() {
                 }
             })
         }
-        others = mapOf(Ways.CHROMECAST to LocalCast(handler), Ways.AIRPLAY to AirPlayLink(this, handler))
+        pages = PagePlayer(this, handler) { !athan }
+        others = mapOf(Ways.CHROMECAST to LocalCast(handler), Ways.AIRPLAY to AirPlayLink(this, handler), Ways.PAGE to pages)
         others.values.forEach { it.available() }
         player.onChange = ::onPlayerChange
         player.rememberQuality(castPrefs().getInt(KEY_QUALITY, 0))
@@ -149,6 +152,8 @@ class CastService : Service() {
         handler.removeCallbacks(queueSaver)
         writeQueue()
         player.stop()
+        // A website's player on the screen goes with eTV Cast (the TV's Chromecast and AirPlay carry on).
+        if (other === pages) pages.stop(quietly = true)
         session?.release()
         session = null
         unregister()
@@ -168,8 +173,13 @@ class CastService : Service() {
 
     // ---------------- the ways ----------------
 
-    /** The other players on this TV that eTV hands a film to: its Chromecast built-in, its AirPlay. */
+    /** The other players on this TV that eTV hands a film to: its Chromecast built-in, its AirPlay,
+     *  and a website's own player in eTV's web view (for pages). */
     private var others: Map<String, OtherPlayer> = emptyMap()
+
+    /** The website's own player, for pages ("type": "page"): its screen finds it here. */
+    lateinit var pages: PagePlayer
+        private set
 
     /** The one playing the film in front of the queue, when it isn't eTV's own player. */
     @Volatile var other: OtherPlayer? = null
@@ -370,8 +380,9 @@ class CastService : Service() {
         val saved = if (startMs == null) resume.get(req.resumeKey) else null
         // Carrying on: a few seconds early, to find your place again.
         val start = startMs ?: saved?.let { (it - 3_000L).coerceAtLeast(0) } ?: 0L
-        val way = others[req.via]?.takeIf { it.available() }
-        if (req.via != Ways.ETV && way == null) notice("${Ways.label(req.via)} isn't on for this TV: playing with eTV")
+        // A page plays in its own player (there's no link for eTV's); a film, the way the phone chose.
+        val way = if (req.isPage) pages else others[req.via]?.takeIf { it.available() }
+        if (!req.isPage && req.via != Ways.ETV && way == null) notice("${Ways.label(req.via)} isn't on for this TV: playing with eTV")
         if (way != null) {
             // Another player on the TV plays it: eTV's own stops, and follows that one instead.
             other?.takeIf { it !== way }?.stop(quietly = true)
@@ -532,7 +543,8 @@ class CastService : Service() {
 
     private val saver = object : Runnable {
         override fun run() {
-            if (player.snapshot.state == CastPlayer.State.PLAYING) savePosition()
+            // eTV's own player, or a website's player in eTV's web view (both can stop without warning).
+            if (player.snapshot.state == CastPlayer.State.PLAYING || (other === pages && pages.state.playing)) savePosition()
             handler.postDelayed(this, SAVE_EVERY_MS)
         }
     }
@@ -1306,6 +1318,8 @@ class CastService : Service() {
         .put("ways", waysJson())
         .put("way", defaultWay())
         .put("names", JSONObject().put("airplay", name).put("chromecast", chromecastName()))
+        // eTV 2.7: plays a web page whose own player plays the film ("type": "page").
+        .put("pages", true)
 
     private fun deviceId(): String = try {
         Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
@@ -1323,23 +1337,26 @@ class CastService : Service() {
     // ---------------- the athan ----------------
 
     private fun holdForAthan(on: Boolean, quiet: Boolean = true, resume: Boolean = true) {
+        // A website's player in eTV's web view waits for the athan like eTV's own.
+        val page = other === pages
         if (on) {
             athan = true
-            showAfterAthan = screenVisible && player.hasMedia
+            showAfterAthan = (screenVisible && player.hasMedia) || (page && pages.screen?.shown == true)
             if (quiet && !held) {
                 held = true
-                heldPlaying = player.playing
-                if (heldPlaying) player.pause()
+                heldPlaying = if (page) pages.state.playing else player.playing
+                if (heldPlaying) if (page) pages.pause() else player.pause()
             }
             return
         }
         athan = false
         if (held) {
             held = false
-            if (resume && heldPlaying) player.play()
+            if (resume && heldPlaying) if (other === pages) pages.resume() else player.play()
             heldPlaying = false
         }
-        if (showAfterAthan && player.hasMedia) launchScreen()
+        if (other === pages && (showAfterAthan || pages.pendingShow)) pages.show()
+        else if (showAfterAthan && player.hasMedia) launchScreen()
         showAfterAthan = false
     }
 
@@ -1585,9 +1602,10 @@ class CastService : Service() {
                 "toggle", "playpause" -> { w.toggle(); return null }
                 "seek" -> { w.seekTo((value * 1000).toLong()); return null }
                 "seekby", "skip" -> { w.seekBy((value * 1000).toLong()); return null }
-                "show" -> return null
+                "show" -> { if (w === pages) pages.show(); return null }
                 "quality", "subtitles", "subtitle", "subtitledelay", "audio" ->
-                    return "${Ways.label(w.way)} chooses that itself: play it the eTV way to choose."
+                    return if (w === pages) "The website's own player plays this film: subtitles and quality are its own."
+                    else "${Ways.label(w.way)} chooses that itself: play it the eTV way to choose."
             }
         }
         return when (action) {
@@ -1657,7 +1675,9 @@ class CastService : Service() {
         val item = queue.current
         val hide = item?.request?.incognito == true && !full
         val j = other?.let { otherStatus(it, item, hide) } ?: etvStatus(hide)
-        return j.put("via", if (other != null) other!!.way else Ways.ETV)
+        // A website's player in eTV's web view is still eTV, to the phones: "page" says which player.
+        return j.put("via", other?.way?.takeIf { it != Ways.PAGE } ?: Ways.ETV)
+            .put("page", other === pages)
             .put("rev", rev)
             .put("item", if (playingAnything()) queue.currentId else -1L)
             .put("private", item?.request?.incognito == true && playingAnything())

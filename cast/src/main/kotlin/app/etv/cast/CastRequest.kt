@@ -35,6 +35,11 @@ data class CastSubtitle(
  * ```
  * The headers are the important part for most websites: the video's server only answers requests
  * that look like they come from its own player, so the TV repeats them on every request.
+ *
+ * `"type": "page"`: not a video but a web page whose own player plays the film (a player that
+ * scrambles its video, like XtremeStream: there's no link to play). `url` is the page to open (the
+ * player's frame), `page` the film site's page (opened instead if the player won't start by itself),
+ * `headers` only the Referer. eTV opens it in a web view ([PagePlayer]) and the player plays it there.
  */
 data class CastRequest(
     val url: String,
@@ -89,7 +94,13 @@ data class CastRequest(
     /** Audio only (a radio stream, a song): the TV shows a calm screen instead of black. */
     val audioOnly: Boolean get() = mime?.startsWith("audio/") == true
 
+    /** A web page whose own player plays the film ([PagePlayer]), not a video eTV's player can open. */
+    val isPage: Boolean get() = mime == PAGE_MIME
+
     companion object {
+        /** What a web page is ("type": "page"): its own player plays the film ([PagePlayer]). */
+        const val PAGE_MIME = "text/html"
+
         /** Headers the player sets itself, or that would break things if copied. */
         private val SKIP = setOf(
             "host", "content-length", "connection", "range", "accept-encoding", "transfer-encoding",
@@ -175,6 +186,7 @@ data class CastRequest(
         /** The sender's hint first; then the link's ending; null: find out from the server. */
         fun videoMime(type: String?, url: String): String? {
             when (type?.trim()?.lowercase(Locale.ROOT)) {
+                "page", "web", "html", PAGE_MIME -> return PAGE_MIME
                 "hls", "m3u8", "m3u", "application/x-mpegurl", "application/vnd.apple.mpegurl", "audio/mpegurl" ->
                     return MimeTypes.APPLICATION_M3U8
                 "dash", "mpd", "application/dash+xml" -> return MimeTypes.APPLICATION_MPD

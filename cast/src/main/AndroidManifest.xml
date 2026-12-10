@@ -20,5 +20,20 @@
             android:exported="false"
             android:process=":cast"
             android:foregroundServiceType="connectedDevice|mediaPlayback" />
+
+        <!-- A website's own player, full screen (for players that scramble their video: there's no
+             link to play, so eTV opens their page). With the player, in eTV Cast's process; its own
+             task, so leaving it returns to whatever was on screen. -->
+        <activity
+            android:name="app.etv.cast.PageActivity"
+            android:process=":cast"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="landscape"
+            android:taskAffinity="app.etv.launcher.castpage"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
     </application>
 </manifest>

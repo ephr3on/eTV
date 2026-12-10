@@ -273,6 +273,17 @@ screen saver may come on.
   again from the phone carries on where it stopped.
 - **During the athan** it pauses like everything else, and carries on afterwards.
 - **Copy-protected (DRM) videos** (Netflix, Disney+, ...) can't be sent this way; the TV says so.
+- **Players that scramble their video** (XtremeStream, which Perverzija uses): they unscramble every piece
+  of the film inside their own page, so there's no link any player could open. Castify sends their page
+  instead, and eTV opens it full screen in its own web view, where the website's player plays the film
+  itself, as in a browser (nothing is copied or unscrambled). It opens the player's own frame with the
+  Referer the film site gave it, presses Play the way you would, fills the screen with the film and hides
+  the rest of the page; if the player won't start that way, it opens the film site's page with the player
+  in it. Pop-ups and pages jumping to other sites (ads) are stopped. It's in the queue like any film, the
+  phone's remote works, it carries on where you were (on the phone, or before) and it waits for the athan.
+  On the TV: OK pauses, Left / Right skip 10 seconds, P+ / P− 5 minutes, Up / Down say where you are,
+  0 – 9 jump, ⏮ ⏭ the queue, Back leaves (where you got to is remembered). Subtitles and quality are the
+  website player's own then.
 
 **Customise → Cast**: on / off, the usual quality, playing the queue, subtitle size, the two subtitle
 languages to look for online, and the TV's address for setting up Castify by hand.
@@ -294,7 +305,7 @@ curl -X POST http://<TV-IP>:7171/cast -H 'Content-Type: application/json' -d '{
 
 | Request | What it does |
 |---|---|
-| `POST /cast` | Plays a video now (the queue follows): `url` (required), `type` (`hls`, `dash`, `smooth`, `rtsp`, `mp4`, `mkv`, `ts`, `mp3`, ...; guessed otherwise), `title`, `page` (the page it came from, for carrying on), `headers`, `subtitles` (`[{url, label, lang, type}]`), `start` (seconds; leave it out to carry on), `poster`, `via` (`etv`, `chromecast`, `airplay`), `private` |
+| `POST /cast` | Plays a video now (the queue follows): `url` (required), `type` (`hls`, `dash`, `smooth`, `rtsp`, `mp4`, `mkv`, `ts`, `mp3`, ...; guessed otherwise; `page`: `url` is a web page whose own player plays the film, opened in eTV's web view, with `page` the film site's page to fall back on and only the `Referer` header), `title`, `page` (the page it came from, for carrying on), `headers`, `subtitles` (`[{url, label, lang, type}]`), `start` (seconds; leave it out to carry on), `poster`, `via` (`etv`, `chromecast`, `airplay`), `private` |
 | `POST /queue` | The same, added at the end of the queue (it plays at once if nothing does). `how`: `new`, `renewed` (it was waiting), `playing` (it's the one playing), `again` (it had played: it waits again, at the end) |
 | `GET /queue` | The queue: `items` (`id`, `title`, `site`, `state`, `current`, `via`, `private`), `rev` |
 | `GET /prefs`, `POST /prefs` | The settings phones share: `languages` (up to three), `auto` (show them by themselves), `look` (`size`, `color`, `box`, `edge`), `way` (the default), and the `choices` |
@@ -305,10 +316,10 @@ curl -X POST http://<TV-IP>:7171/cast -H 'Content-Type: application/json' -d '{
 | `POST /subtitles/online/search` | Look again: `name` (and `year`, `season`, `episode`); no name: from the website's title |
 | `POST /subtitles/online/match` | `{"id": "tt..."}`: it's this one of the `candidates` |
 | `POST /subtitles/online/use` | `{"id": ...}`: downloads one of the `results` and shows it |
-| `GET /status` | What's playing: `state`, `title`, `position`, `duration`, `quality`, `qualities`, `subtitles`, `subtitle`, `subtitleDelay`, `queue`, `error`, `via` (the way it plays), `private`, `privateSession`, `rev` (goes up whenever the queue or the settings change: read them again) |
+| `GET /status` | What's playing: `state`, `title`, `position`, `duration`, `quality`, `qualities`, `subtitles`, `subtitle`, `subtitleDelay`, `queue`, `error`, `via` (the way it plays), `page` (a website's own player plays it, in eTV's web view), `private`, `privateSession`, `rev` (goes up whenever the queue or the settings change: read them again) |
 | `POST /control` | `{"action": ..., "value": ...}`: `play`, `pause`, `toggle`, `seek` / `seekBy` (seconds), `stop`, `next`, `previous`, `quality` (a height, 0 = automatic), `subtitles` (the next), `subtitle` (with `"id"`; `"off"`), `subtitleDelay` (seconds added; 0 resets), `audio` |
 | `POST /stop` | Ends it (the queue stays) |
-| `GET /` | Who's there: `{"app": "eTV", "name": ..., "api": 2, "ip": ..., "ways": {"etv", "chromecast", "airplay"}, "way": ..., "names": {"airplay", "chromecast"}}` |
+| `GET /` | Who's there: `{"app": "eTV", "name": ..., "api": 2, "ip": ..., "ways": {"etv", "chromecast", "airplay"}, "way": ..., "names": {"airplay", "chromecast"}, "pages": true}` (`pages`: it plays `"type": "page"`, from eTV 2.7) |
 
 Add `?private=1` to `/status`, `/queue` and `/control` to see private films by name. The Bonjour record also
 carries the TV's IPv4 address (`ip`), so phones reach it even where the name resolves to IPv6 only.
@@ -473,6 +484,9 @@ cast/                        eTV Cast (Media3): the web API, the player, the med
   SubtitleSearch.kt          finding subtitles online without an account (the film's name → IMDb → OpenSubtitles)
   StreamFixes.kt             streams made for one player: tokens on every request, pictures before the video
   ResumeStore.kt             where each film got to
+  PagePlayer.kt              a website's own player, as one more way a film plays (pages: scrambled players)
+  PageActivity.kt            its screen: the page in a web view, full screen, with the remote
+  assets/etv-page.js         in every frame of that page: finds the film, fills the screen, plays, reports
 ```
 
 minSdk 21 (Android TV 5.0+; AirPlay from Android 8), targetSdk 35.

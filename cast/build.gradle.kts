@@ -47,6 +47,9 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:1.3.1")
     implementation("androidx.media3:media3-exoplayer-smoothstreaming:1.3.1")
     implementation("androidx.media3:media3-exoplayer-rtsp:1.3.1")
+    // A website's own player in a web view (pages): its little script in every frame of the page,
+    // before the page's own scripts (WebViewCompat.addDocumentStartJavaScript).
+    implementation("androidx.webkit:webkit:1.12.1")
 
     testImplementation("junit:junit:4.13.2")
     // The real org.json for tests on a computer (Android's own is only there on a device).

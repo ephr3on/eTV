@@ -36,11 +36,16 @@ import javax.net.ssl.X509TrustManager
  *   link the way a phone would ([LocalCast]), and follows it, so the queue carries on afterwards.
  * - **AirPlay** ([AIRPLAY]): eTV's AirPlay receiver plays it, as if an iPhone had AirPlayed the link
  *   ([AirPlayLink]); it tells eTV when it ends, and the queue carries on.
+ *
+ * And one that's never chosen: a web page whose own player plays the film ([PAGE], [PagePlayer]),
+ * for players that scramble their video. A page always plays that way.
  */
 object Ways {
     const val ETV = "etv"
     const val CHROMECAST = "chromecast"
     const val AIRPLAY = "airplay"
+    /** The website's own player, in eTV's web view ([PagePlayer]): only for "type": "page". */
+    const val PAGE = "page"
 
     val all = listOf(ETV, CHROMECAST, AIRPLAY)
 
@@ -53,6 +58,7 @@ object Ways {
     fun label(way: String): String = when (way) {
         CHROMECAST -> "Chromecast"
         AIRPLAY -> "AirPlay"
+        PAGE -> "The website's player"
         else -> "eTV"
     }
 

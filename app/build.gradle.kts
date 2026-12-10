@@ -12,8 +12,8 @@ android {
         minSdk = 21
         targetSdk = 35
         // GitHub sets ETV_VERSION_CODE (100 + the build number) so every build counts as newer.
-        versionCode = System.getenv("ETV_VERSION_CODE")?.toIntOrNull() ?: 6
-        versionName = "2.6.1"
+        versionCode = System.getenv("ETV_VERSION_CODE")?.toIntOrNull() ?: 7
+        versionName = "2.7.0"
     }
 
     // One fixed key, so every new build installs over the previous one.
