@@ -23,8 +23,10 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import java.util.Locale
@@ -93,6 +95,27 @@ class CastPlayer(private val context: Context) {
     var request: CastRequest? = null
         private set
 
+    /** The link playing now: the request's own, or one of its [CastRequest.qualities]. */
+    private var playingUrl: String? = null
+
+    /** The most this film may be (a quality the TV's decoder refused is skipped); 0: no limit. */
+    private var capHeight = 0
+
+    /**
+     * The next film in the queue, already loading behind this one so it starts the moment this
+     * one ends (its queue id, or -1).
+     */
+    var nextId = -1L
+        private set
+    private var nextRequest: CastRequest? = null
+    private var nextUrl: String? = null
+
+    /** The film behind this one took over ([auto]: this one ended; else ⏭): its queue id (main thread). */
+    var onAdvanced: ((id: Long, auto: Boolean) -> Unit)? = null
+
+    /** The film loading behind this one couldn't load: its queue id, to start it the usual way. */
+    var onNextFailed: ((id: Long) -> Unit)? = null
+
     @Volatile var snapshot = Snapshot()
         private set
 
@@ -134,13 +157,27 @@ class CastPlayer(private val context: Context) {
         videoHeight = 0
         resumedFromMs = resumedFrom
         qualityApplied = false
+        capHeight = 0
         embeddedOff = true
         speed = 1f
         seq++
         build(req, req.mime, startMs, playWhenReady)
     }
 
-    private fun build(req: CastRequest, mime: String?, startMs: Long, playWhenReady: Boolean) {
+    /** Which of the film's links to play: the quality chosen (the best when automatic), or its own. */
+    private fun pick(req: CastRequest, cap: Int = 0): Pair<String, String?> {
+        val qs = req.qualities
+        if (qs.isEmpty()) return req.url to req.mime
+        val limit = listOf(preferredHeight, cap).filter { it > 0 }.minOrNull() ?: Int.MAX_VALUE
+        val q = qs.firstOrNull { it.height <= limit } ?: qs.last()
+        return q.url to (q.mime ?: if (q.url == req.url) req.mime else null)
+    }
+
+    /**
+     * One film as the player loads it, with its own website's headers on every request (each film in
+     * the queue keeps its own, also while the next one loads behind this one).
+     */
+    private fun sourceFor(req: CastRequest, url: String, mime: String?): MediaSource {
         val http = DefaultHttpDataSource.Factory()
             .setUserAgent(req.userAgent ?: DEFAULT_UA)
             .setDefaultRequestProperties(req.headers)
@@ -149,9 +186,23 @@ class CastPlayer(private val context: Context) {
             .setAllowCrossProtocolRedirects(true)
         // Streams some websites disguise for their own player only (a token on every request,
         // pictures in front of the video): eTV plays them too.
-        val fixed = StreamFixes.Factory(DefaultDataSource.Factory(context, http), StreamFixes.TokenCarry.from(req.url))
-        val sources = DefaultMediaSourceFactory(fixed)
+        val fixed = StreamFixes.Factory(DefaultDataSource.Factory(context, http), StreamFixes.TokenCarry.from(url))
+        val item = MediaItem.Builder()
+            .setUri(url)
+            .apply { if (mime != null) setMimeType(mime) }
+            // The website's subtitle files are eTV's own (CastService), not the player's: their
+            // timing can be moved, and any format or text encoding works.
+            .setMediaMetadata(MediaMetadata.Builder().setTitle(req.title).build())
+            .build()
+        return DefaultMediaSourceFactory(fixed)
             .setLoadErrorHandlingPolicy(PatientRetries())
+            .createMediaSource(item)
+    }
+
+    private fun build(req: CastRequest, mime: String?, startMs: Long, playWhenReady: Boolean) {
+        val (url, qualityMime) = pick(req, capHeight)
+        playingUrl = url
+        val sources = DefaultMediaSourceFactory(context).setLoadErrorHandlingPolicy(PatientRetries())
 
         val load = DefaultLoadControl.Builder()
             // Keep 30–90 s ahead; start after 1.5 s, and after a stall wait for 3 s so it doesn't
@@ -186,14 +237,8 @@ class CastPlayer(private val context: Context) {
         p.addListener(listener)
         surface?.let { p.setVideoSurface(it) }
 
-        val item = MediaItem.Builder()
-            .setUri(req.url)
-            .apply { if (mime != null) setMimeType(mime) }
-            // The website's subtitle files are eTV's own (CastService), not the player's: their
-            // timing can be moved, and any format or text encoding works.
-            .setMediaMetadata(MediaMetadata.Builder().setTitle(req.title).build())
-            .build()
-        p.setMediaItem(item, startMs.coerceAtLeast(0))
+        // A retry as another stream type wins over what the link said.
+        p.setMediaSource(sourceFor(req, url, if (mime != req.mime) mime else qualityMime), startMs.coerceAtLeast(0))
         // Subtitles inside the stream only show when chosen (or marked as the ones to show).
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, embeddedOff)
@@ -268,7 +313,47 @@ class CastPlayer(private val context: Context) {
             it.release()
         }
         player = null
+        nextRequest = null
+        nextId = -1L
+        nextUrl = null
         onCues?.invoke("")
+    }
+
+    // ---------------- the next film, ready behind this one ----------------
+
+    /**
+     * The film that follows in the queue ([id] there), or none: it loads behind this one (with its
+     * own website's headers) and starts the moment this one ends, without a pause in between.
+     */
+    fun setNext(req: CastRequest?, id: Long) {
+        val p = player ?: return
+        if (req == null) {
+            if (nextId != -1L) dropNext(p)
+            return
+        }
+        if (id == nextId && req === nextRequest) return
+        dropNext(p)
+        val (url, mime) = pick(req)
+        p.addMediaSource(sourceFor(req, url, mime))
+        nextRequest = req
+        nextId = id
+        nextUrl = url
+    }
+
+    private fun dropNext(p: ExoPlayer) {
+        val cur = p.currentMediaItemIndex
+        if (p.mediaItemCount > cur + 1) p.removeMediaItems(cur + 1, p.mediaItemCount)
+        nextRequest = null
+        nextId = -1L
+        nextUrl = null
+    }
+
+    /** ⏭ to the film already loading behind this one (false if there's none). */
+    fun skipToNext(): Boolean {
+        val p = player ?: return false
+        if (nextId == -1L || !p.hasNextMediaItem()) return false
+        p.seekToNextMediaItem()
+        return true
     }
 
     fun setSurface(s: Surface) {
@@ -356,6 +441,8 @@ class CastPlayer(private val context: Context) {
 
     /** The heights the video comes in, highest first (several only for HLS, DASH and Smooth). */
     fun qualities(): List<Int> {
+        // A film whose qualities are links of their own: those.
+        request?.qualities?.takeIf { it.isNotEmpty() }?.let { return it.map { q -> q.height } }
         val p = player ?: return emptyList()
         val heights = sortedSetOf<Int>(compareByDescending { it })
         for (g in p.currentTracks.groups) {
@@ -373,8 +460,22 @@ class CastPlayer(private val context: Context) {
     /** Plays at [height] from now on (0: automatic, as the connection allows). */
     fun setQuality(height: Int) {
         preferredHeight = height.coerceAtLeast(0)
-        applyQuality()
+        val req = request
+        if (req != null && req.qualities.isNotEmpty()) {
+            capHeight = 0
+            switchLink(req)
+        } else {
+            applyQuality()
+        }
         changed()
+    }
+
+    /** Another of the film's links (its qualities): from the same moment, the next film kept. */
+    private fun switchLink(req: CastRequest) {
+        val p = player ?: return
+        val (url, _) = pick(req, capHeight)
+        if (url == playingUrl) return
+        rebuild(req, req.mime, p.currentPosition, p.playWhenReady)
     }
 
     /** The preference as remembered from before (eTV's settings), without changing what plays. */
@@ -467,7 +568,43 @@ class CastPlayer(private val context: Context) {
         }
 
         override fun onTracksChanged(tracks: Tracks) {
-            if (!qualityApplied && preferredHeight > 0 && qualities().isNotEmpty()) applyQuality()
+            if (!qualityApplied && preferredHeight > 0 && request?.qualities.isNullOrEmpty() && qualities().isNotEmpty()) applyQuality()
+            changed()
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) return
+            val p = player ?: return
+            val next = nextRequest ?: return
+            val id = nextId
+            // The film behind took over, with nothing in between: it's the one playing now.
+            request = next
+            playingUrl = nextUrl
+            nextRequest = null
+            nextId = -1L
+            nextUrl = null
+            retries = 0
+            triedAs = next.mime
+            failure = null
+            expired = false
+            resumedFromMs = 0L
+            qualityApplied = false
+            capHeight = 0
+            videoHeight = 0
+            seq++
+            if (speed != 1f) {
+                speed = 1f
+                p.setPlaybackSpeed(1f)
+            }
+            // The film before leaves the list: the one playing is always the first.
+            if (p.currentMediaItemIndex > 0) p.removeMediaItems(0, p.currentMediaItemIndex)
+            embeddedOff = true
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+            onAdvanced?.invoke(id, reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
             changed()
         }
 
@@ -488,6 +625,17 @@ class CastPlayer(private val context: Context) {
             val p = player ?: return
             val req = request ?: return
             Log.w(TAG, "player error ${error.errorCodeName}", error)
+            // The film loading behind this one broke (this one has played to its end by then): it
+            // leaves, and is loaded again by itself, with its own retries and messages.
+            val period = (error as? ExoPlaybackException)?.mediaPeriodId
+            if (nextId != -1L && period != null &&
+                p.currentTimeline.getIndexOfPeriod(period.periodUid).let { it >= 0 && it != p.currentPeriodIndex }
+            ) {
+                val id = nextId
+                dropNext(p)
+                onNextFailed?.invoke(id)
+                return
+            }
             val status = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
             when {
                 // A live stream that fell behind: back to the live edge.
@@ -509,6 +657,13 @@ class CastPlayer(private val context: Context) {
                     triedAs = MimeTypes.APPLICATION_MPD
                     retryAs(MimeTypes.APPLICATION_MPD)
                 }
+                // The TV's decoder refused this quality (a file of its own): the next one down.
+                req.qualities.isNotEmpty() && isDecoding(error.errorCode) &&
+                    req.qualities.indexOfFirst { it.url == playingUrl }.let { it >= 0 && it < req.qualities.size - 1 } -> {
+                    val i = req.qualities.indexOfFirst { it.url == playingUrl }
+                    capHeight = req.qualities[i + 1].height
+                    rebuild(req, req.mime, p.currentPosition, true)
+                }
                 // The network, a slow server, a server error: try again from the same moment.
                 isNetwork(error.errorCode, status) && retries < MAX_RETRIES -> {
                     retries++
@@ -525,10 +680,16 @@ class CastPlayer(private val context: Context) {
     private fun retryAs(mime: String) {
         val req = request ?: return
         val p = player ?: return
-        val pos = p.currentPosition
-        val play = p.playWhenReady
+        rebuild(req, mime, p.currentPosition, p.playWhenReady)
+    }
+
+    /** The same film loaded again from [pos] (another link or type), the next one kept behind it. */
+    private fun rebuild(req: CastRequest, mime: String?, pos: Long, play: Boolean) {
+        val next = nextRequest
+        val nid = nextId
         release()
         build(req, mime, pos, play)
+        if (next != null) setNext(next, nid)
     }
 
     private fun fail(message: String, expired: Boolean = false) {
@@ -540,6 +701,12 @@ class CastPlayer(private val context: Context) {
         code == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
             code == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
             code == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+
+    private fun isDecoding(code: Int) =
+        code == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            code == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+            code == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+            code == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
 
     private fun isNetwork(code: Int, status: Int?) = when (code) {
         PlaybackException.ERROR_CODE_IO_UNSPECIFIED,

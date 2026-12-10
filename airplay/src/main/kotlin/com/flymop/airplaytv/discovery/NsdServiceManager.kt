@@ -13,6 +13,9 @@ class NsdServiceManager(private val ctx: Context) {
     private var raopRegistration: NsdManager.RegistrationListener? = null
     private var airplayRegistration: NsdManager.RegistrationListener? = null
 
+    /** eTV: the name the AirPlay service really got (the network may have made it "eTV (2)"). */
+    var onAirplayName: ((String) -> Unit)? = null
+
     fun acquireMulticastLock() {
         val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         multicastLock = wifi.createMulticastLock("airplay_mdns").apply {
@@ -63,6 +66,7 @@ class NsdServiceManager(private val ctx: Context) {
         airplayRegistration = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {
                 Log.i(TAG, "AirPlay registered: ${info.serviceName}")
+                info.serviceName?.let { onAirplayName?.invoke(it) }
             }
             override fun onRegistrationFailed(info: NsdServiceInfo, code: Int) {
                 Log.e(TAG, "AirPlay registration failed ($code) for '${info.serviceName}'")

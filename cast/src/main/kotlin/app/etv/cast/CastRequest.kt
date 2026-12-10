@@ -16,6 +16,12 @@ data class CastSubtitle(
 )
 
 /**
+ * One of a video's qualities, when the website has each as a file (or stream) of its own rather than
+ * one adaptive stream: "720p" → its link.
+ */
+data class CastQuality(val url: String, val label: String, val height: Int, val mime: String?)
+
+/**
  * What a phone sends to play something: POST /cast with a JSON body.
  *
  * ```
@@ -30,7 +36,9 @@ data class CastSubtitle(
  *   "start": 0,                                          (seconds; omit to carry on where you were)
  *   "poster": "https://.../poster.jpg",
  *   "via": "etv" | "chromecast" | "airplay",            (which player on the TV: see [Ways])
- *   "private": true                                      (sent from a private tab: see [CastService])
+ *   "private": true,                                     (sent from a private tab: see [CastService])
+ *   "qualities": [ { "url": "...", "label": "1080p", "height": 1080, "type": "mp4" } ]
+ *                                                        (the video's other qualities, each its own link)
  * }
  * ```
  * The headers are the important part for most websites: the video's server only answers requests
@@ -50,6 +58,8 @@ data class CastRequest(
     val via: String = Ways.ETV,
     /** From a private tab: never saved, gone when the private session ends. */
     val incognito: Boolean = false,
+    /** The video's qualities, each its own link (highest first); empty for one (adaptive) stream. */
+    val qualities: List<CastQuality> = emptyList(),
 ) {
     /** "Carry on where you were" goes by the page the film came from (links change every visit). */
     val resumeKey: String
@@ -84,6 +94,9 @@ data class CastRequest(
         poster?.let { put("poster", it) }
         put("via", via)
         if (incognito) put("private", true)
+        if (qualities.isNotEmpty()) put("qualities", JSONArray().apply {
+            qualities.forEach { q -> put(JSONObject().put("url", q.url).put("label", q.label).put("height", q.height).apply { q.mime?.let { put("mime", it) } }) }
+        })
     }
 
     /** Audio only (a radio stream, a song): the TV shows a calm screen instead of black. */
@@ -157,7 +170,41 @@ data class CastRequest(
                 poster = o.optString("poster").trim().takeIf { it.startsWith("http") },
                 via = Ways.normalize(o.optString("via")),
                 incognito = o.optBoolean("private", false),
+                qualities = parseQualities(o.optJSONArray("qualities")),
             )
+        }
+
+        /** "1080p", "Full HD", "4K", "HD" → a height (0 if it doesn't say). */
+        fun heightOf(label: String): Int {
+            val l = label.lowercase(Locale.ROOT)
+            Regex("(\\d{3,4})\\s*p?").find(l)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 144..4320 }?.let { return it }
+            return when {
+                "8k" in l -> 4320
+                "4k" in l || "uhd" in l || "2160" in l -> 2160
+                "2k" in l || "qhd" in l -> 1440
+                "fhd" in l || "full hd" in l || "fullhd" in l -> 1080
+                "hd" in l || "high" in l -> 720
+                "sd" in l || "medium" in l -> 480
+                "low" in l -> 360
+                else -> 0
+            }
+        }
+
+        /** The video's qualities (each with a height, one link each), highest first. */
+        private fun parseQualities(arr: JSONArray?): List<CastQuality> {
+            arr ?: return emptyList()
+            val out = ArrayList<CastQuality>()
+            for (i in 0 until arr.length()) {
+                val q = arr.optJSONObject(i) ?: continue
+                val url = q.optString("url").trim()
+                if (!url.startsWith("http://") && !url.startsWith("https://")) continue
+                val label = q.optString("label").trim()
+                val height = q.optInt("height", 0).takeIf { it > 0 } ?: heightOf(label)
+                if (height <= 0 || out.any { it.url == url || it.height == height }) continue
+                out += CastQuality(url, label.ifEmpty { "${height}p" }, height,
+                    q.optString("mime").takeIf { it.isNotBlank() } ?: videoMime(q.optString("type"), url))
+            }
+            return if (out.size < 2) emptyList() else out.sortedByDescending { it.height }
         }
 
         /** "referer" → "Referer", "user-agent" → "User-Agent". */

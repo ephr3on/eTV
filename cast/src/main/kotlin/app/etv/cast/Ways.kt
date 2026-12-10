@@ -57,6 +57,22 @@ object Ways {
     }
 
     /** The TV's address on the home network (IPv4). */
+    /**
+     * Every address the TV has on its networks (Wi-Fi and cable, IPv4 and IPv6, without the "%wlan0"
+     * scope; IPv6 as Java writes it: "fe80:0:0:0:1a2b:..."): what its Chromecast and its AirPlay may
+     * be found under, so Castify knows they're this same TV.
+     */
+    fun allAddresses(): List<String> = try {
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filter { !it.isLoopbackAddress }
+            .mapNotNull { it.hostAddress?.substringBefore('%')?.lowercase() }
+            .distinct()
+    } catch (_: Exception) {
+        emptyList()
+    }
+
     fun ownAddress(): String? = try {
         NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             .filter { it.isUp && !it.isLoopback }
@@ -121,6 +137,12 @@ class LocalCast(private val main: Handler) : OtherPlayer {
     private val timer = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "eTV-chromecast-timer").apply { isDaemon = true } }
     @Volatile private var session: Session? = null
 
+    /** The name phones show for the TV's Chromecast ("Living room TV"), and its id (Bonjour "id"). */
+    @Volatile var friendlyName: String? = null
+        private set
+    @Volatile var castId: String? = null
+        private set
+
     override fun available(): Boolean {
         val now = SystemClock.elapsedRealtime()
         if (!checking && (checkedAt == 0L || now - checkedAt > (if (host == null) 30_000L else 300_000L))) {
@@ -128,10 +150,26 @@ class LocalCast(private val main: Handler) : OtherPlayer {
             checkedAt = now
             Thread({
                 host = probe()
+                host?.let { about(it) }
                 checking = false
             }, "eTV-chromecast-probe").apply { isDaemon = true }.start()
         }
         return host != null
+    }
+
+    /** What the Chromecast calls itself (its setup page on port 8008), best effort. */
+    private fun about(h: String) {
+        try {
+            val c = java.net.URL("http://$h:8008/setup/eureka_info?params=name,device_info").openConnection() as java.net.HttpURLConnection
+            c.connectTimeout = 1_500
+            c.readTimeout = 2_000
+            val text = c.inputStream.bufferedReader().use { it.readText() }
+            c.disconnect()
+            val j = JSONObject(text)
+            j.optString("name").takeIf { it.isNotBlank() }?.let { friendlyName = it }
+            j.optString("ssdp_udn").takeIf { it.isNotBlank() }?.let { castId = it.replace("-", "").lowercase() }
+        } catch (_: Exception) {
+        }
     }
 
     /** The address the TV's Chromecast built-in answers on (its own LAN address, or the loopback). */

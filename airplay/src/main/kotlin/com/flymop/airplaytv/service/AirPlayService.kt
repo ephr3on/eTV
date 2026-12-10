@@ -498,11 +498,17 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         if (prefs.getBoolean(Prefs.ADVERTISE_AUDIO, Prefs.DEF_ADVERTISE_AUDIO)) {
             nsdManager?.registerRaop(raopName, port, raopTxt)
         }
+        // eTV: the status says the name it really got and its device id (the "deviceid" Apple
+        // devices see), so Castify knows this AirPlay is the same TV as its eTV.
+        val deviceId = macToString(hwAddr)
+        nsdManager?.onAirplayName = { registered ->
+            if (_serverState.value == ServerState.RUNNING) _writeStatus("ready\n$registered\n$port\n$deviceId")
+        }
         nsdManager?.registerAirplay(resolvedName, port, airplayTxt)
 
         _serverState.value = ServerState.RUNNING
         lastProblem = null
-        _writeStatus("ready\n$resolvedName\n$port")
+        _writeStatus("ready\n$resolvedName\n$port\n$deviceId")
         _watchNetwork()
         if (ensureServiceStarted) {
             ContextCompat.startForegroundService(this, Intent(this, AirPlayService::class.java))

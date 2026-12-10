@@ -111,6 +111,14 @@ class CastService : Service() {
         others = mapOf(Ways.CHROMECAST to LocalCast(handler), Ways.AIRPLAY to AirPlayLink(this, handler))
         others.values.forEach { it.available() }
         player.onChange = ::onPlayerChange
+        player.onAdvanced = ::onAdvanced
+        player.onNextFailed = { id ->
+            // This film played to its end; the next one couldn't load behind it: it starts the usual way.
+            player.request?.let { resume.clear(it.resumeKey) }
+            queue.finished()
+            player.stop()
+            queue.find(id)?.let { playItem(it, show = screenVisible) }
+        }
         player.rememberQuality(castPrefs().getInt(KEY_QUALITY, 0))
         readQueue()
         handler.postDelayed(saver, SAVE_EVERY_MS)
@@ -211,7 +219,7 @@ class CastService : Service() {
                     if (sleep == Sleep.END_OF_FILM) {
                         sleep = Sleep.OFF
                     } else if (next != null && autoplay()) {
-                        scheduleAdvance(next, 1_500L, show = true)
+                        scheduleAdvance(next, 0L, show = true)
                     }
                 }
                 error != null -> {
@@ -415,8 +423,73 @@ class CastService : Service() {
     /** ⏭: the next film in the queue (false if there's none). */
     fun playNext(show: Boolean): Boolean {
         val n = queue.next() ?: return false
+        // Already loading behind this one: it takes over at once.
+        if (other == null && player.nextId == n.id) {
+            cancelAdvance()
+            savePosition()
+            if (player.skipToNext()) return true
+        }
         playItem(n, show)
         return true
+    }
+
+    // ---------------- one film straight after the other ----------------
+
+    private val nextSyncer = Runnable { syncNext() }
+
+    private fun syncNextSoon() {
+        handler.removeCallbacks(nextSyncer)
+        handler.post(nextSyncer)
+    }
+
+    /**
+     * The film after this one loads behind it, so it starts the moment this one ends: nothing in
+     * between, no loading. Only when it will really follow (autoplay on, no sleep timer for this
+     * film), eTV plays both, and it starts from the beginning (a film you're part way through
+     * starts where you were, the usual way).
+     */
+    private fun syncNext() {
+        val cur = queue.current
+        val next = queue.nextToPlay()
+        val req = player.request
+        val ok = cur != null && next != null && req != null && other == null &&
+            cur.state == QueueItem.State.PLAYING && cur.request === req &&
+            autoplay() && sleep != Sleep.END_OF_FILM && !player.snapshot.live &&
+            player.snapshot.state != CastPlayer.State.ERROR &&
+            (next.request.via == Ways.ETV || others[next.request.via]?.available() != true) &&
+            (next.request.incognito || resume.get(next.request.resumeKey) == null)
+        if (ok) player.setNext(next!!.request, next.id) else player.setNext(null, -1L)
+    }
+
+    /** The film behind took over (main thread): [auto] when the one before played to its end, else ⏭. */
+    private fun onAdvanced(id: Long, auto: Boolean) {
+        cancelAdvance()
+        val before = queue.current
+        if (auto) {
+            before?.request?.let { resume.clear(it.resumeKey) }
+            queue.finished()
+        }
+        val item = queue.find(id)
+        if (item == null) {
+            // Taken out of the queue just now: what's next instead.
+            player.stop()
+            queue.nextToPlay()?.let { playItem(it, show = screenVisible) } ?: stopCast()
+            return
+        }
+        queue.start(item)
+        if (item.request.incognito) touchPrivate()
+        loadTracks(item)
+        if (online?.itemId != item.id) {
+            online = null
+            searchToken++
+            onlineChanged()
+        }
+        poster = null
+        session?.isActive = true
+        updateSession()
+        loadPoster(item.request)
+        updateNotification()
+        saveQueue()
     }
 
     /** ⏮: the film before (false if there's none). */
@@ -508,8 +581,8 @@ class CastService : Service() {
                 sleep = Sleep.OFF
                 notice("Sleep timer: that was the last one")
             } else if (next != null && autoplay()) {
-                // A few seconds to see what's next (and press OK, or Back to stop).
-                scheduleAdvance(next, if (screenVisible) UP_NEXT_MS else 1_500L)
+                // Straight on (usually it was already loading behind this one, and this doesn't run).
+                scheduleAdvance(next, 0L)
             } else {
                 // Finished with nobody watching the screen: tidy up after a moment.
                 val seq = s.seq
@@ -533,6 +606,8 @@ class CastService : Service() {
     private val saver = object : Runnable {
         override fun run() {
             if (player.snapshot.state == CastPlayer.State.PLAYING) savePosition()
+            // Autoplay switched off (or on) in the settings meanwhile.
+            syncNext()
             handler.postDelayed(this, SAVE_EVERY_MS)
         }
     }
@@ -566,6 +641,7 @@ class CastService : Service() {
         handler.removeCallbacks(sleeper)
         sleep = Sleep.END_OF_FILM
         sleepAtMs = 0L
+        syncNext()
     }
 
     /** What's left on the sleep timer (ms), or null when it isn't counting down. */
@@ -1107,6 +1183,7 @@ class CastService : Service() {
     private val queueSaver = Runnable { writeQueue() }
 
     private fun saveQueue() {
+        syncNextSoon()
         bump()
         handler.removeCallbacks(queueSaver)
         handler.postDelayed(queueSaver, 400L)
@@ -1305,7 +1382,21 @@ class CastService : Service() {
         .put("port", server.port)
         .put("ways", waysJson())
         .put("way", defaultWay())
-        .put("names", JSONObject().put("airplay", name).put("chromecast", chromecastName()))
+        // Every address it has, and what its Chromecast and AirPlay call themselves: so phones show
+        // this TV once, however they found it.
+        .put("ips", JSONArray(Ways.allAddresses()))
+        .put("names", JSONObject().put("airplay", airplayName() ?: name).put("chromecast", chromecastName()))
+        .put("ids", JSONObject().put("airplay", airplayStatus().getOrNull(3).orEmpty())
+            .put("chromecast", (others[Ways.CHROMECAST] as? LocalCast)?.castId.orEmpty()))
+
+    /** The AirPlay receiver's status file: "ready", its name, port, device id (another process). */
+    private fun airplayStatus(): List<String> = try {
+        File(filesDir, AIRPLAY_STATUS_FILE).takeIf { it.exists() }?.readLines().orEmpty()
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun airplayName(): String? = airplayStatus().takeIf { it.firstOrNull() == "ready" }?.getOrNull(1)?.takeIf { it.isNotBlank() }
 
     private fun deviceId(): String = try {
         Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
@@ -1314,7 +1405,7 @@ class CastService : Service() {
     }
 
     /** The name the TV's Chromecast built-in goes by (the TV's own name). */
-    private fun chromecastName(): String = try {
+    private fun chromecastName(): String = (others[Ways.CHROMECAST] as? LocalCast)?.friendlyName ?: try {
         Settings.Global.getString(contentResolver, "device_name")?.takeIf { it.isNotBlank() } ?: Build.MODEL
     } catch (_: Exception) {
         Build.MODEL
@@ -1937,6 +2028,8 @@ class CastService : Service() {
         const val META_KIND = "etv.kind"
 
         const val STATUS_FILE = "cast-status"
+        /** The AirPlay receiver's (com.flymop.airplaytv.service.AirPlayService.STATUS_FILE). */
+        private const val AIRPLAY_STATUS_FILE = "airplay-status"
         const val PREFS = "cast-service"
         private const val QUEUE_PREFS = "cast-queue"
         /** eTV's Cast settings (shared with Customise): the quality and "play the next film". */
