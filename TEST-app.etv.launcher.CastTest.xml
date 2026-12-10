@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="app.etv.launcher.CastTest" tests="4" skipped="0" failures="0" errors="0" timestamp="2026-12-10T01:35:43.500Z" hostname="ip-10-0-138-18" time="0.093">
+  <properties/>
+  <testcase name="readsWhatCastifySends" classname="app.etv.launcher.CastTest" time="0.037"/>
+  <testcase name="withoutAPageCarryingOnIgnoresTheToken" classname="app.etv.launcher.CastTest" time="0.02"/>
+  <testcase name="guessesTheKindOfVideo" classname="app.etv.launcher.CastTest" time="0.02"/>
+  <testcase name="refusesABlobLink" classname="app.etv.launcher.CastTest" time="0.015"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

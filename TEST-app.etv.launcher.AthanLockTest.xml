@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="app.etv.launcher.AthanLockTest" tests="2" skipped="0" failures="0" errors="0" timestamp="2026-12-10T01:35:22.796Z" hostname="ip-10-0-138-18" time="14.671">
+  <properties/>
+  <testcase name="onlyTheCodeEndsIt" classname="app.etv.launcher.AthanLockTest" time="14.563"/>
+  <testcase name="hashMatchesTheReference" classname="app.etv.launcher.AthanLockTest" time="0.108"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[Invalid ID 0x00000000.
+]]></system-err>
+</testsuite>

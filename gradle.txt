@@ -1,0 +1,105 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/8.14.3/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+> Task :airplay:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :airplay:preBuild UP-TO-DATE
+> Task :airplay:preDebugBuild UP-TO-DATE
+> Task :airplay:generateDebugResValues
+> Task :airplay:generateDebugResources
+> Task :airplay:packageDebugResources
+> Task :airplay:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :airplay:javaPreCompileDebug
+> Task :airplay:javaPreCompileDebugUnitTest
+> Task :airplay:compileDebugLibraryResources
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :cast:preBuild UP-TO-DATE
+> Task :cast:preDebugBuild UP-TO-DATE
+> Task :airplay:writeDebugAarMetadata
+> Task :cast:writeDebugAarMetadata
+> Task :app:generateDebugResValues
+> Task :airplay:parseDebugLocalResources
+> Task :app:checkDebugAarMetadata
+> Task :cast:generateDebugResValues
+> Task :cast:generateDebugResources
+> Task :airplay:generateDebugRFile
+> Task :cast:packageDebugResources
+> Task :app:mapDebugSourceSetPaths
+> Task :app:generateDebugResources
+> Task :airplay:generateDebugUnitTestStubRFile
+> Task :app:packageDebugResources
+> Task :app:createDebugCompatibleScreenManifests
+> Task :app:parseDebugLocalResources
+> Task :airplay:extractDeepLinksDebug
+> Task :app:extractDeepLinksDebug
+> Task :cast:extractDeepLinksDebug
+> Task :app:mergeDebugResources
+> Task :cast:processDebugManifest
+> Task :airplay:processDebugManifest
+> Task :cast:compileDebugLibraryResources
+> Task :app:processDebugMainManifest
+> Task :app:processDebugManifest
+> Task :cast:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :cast:parseDebugLocalResources
+> Task :cast:javaPreCompileDebug
+> Task :app:processDebugManifestForPackage
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:javaPreCompileDebug
+> Task :cast:generateDebugRFile
+> Task :app:javaPreCompileDebugUnitTest
+> Task :airplay:mergeDebugShaders
+> Task :airplay:compileDebugShaders NO-SOURCE
+> Task :airplay:generateDebugAssets UP-TO-DATE
+> Task :airplay:mergeDebugAssets
+> Task :app:mergeDebugShaders
+> Task :app:compileDebugShaders NO-SOURCE
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :cast:mergeDebugShaders
+> Task :cast:compileDebugShaders NO-SOURCE
+> Task :cast:generateDebugAssets UP-TO-DATE
+> Task :cast:mergeDebugAssets
+> Task :app:processDebugResources
+> Task :app:mergeDebugAssets
+> Task :app:packageDebugUnitTestForUnitTest
+> Task :cast:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:generateDebugUnitTestConfig
+> Task :cast:javaPreCompileDebugUnitTest
+> Task :cast:generateDebugUnitTestStubRFile
+
+> Task :airplay:compileDebugKotlin
+w: file:///home/runner/work/eTV/eTV/airplay/src/main/kotlin/com/flymop/airplaytv/audio/DacpController.kt:65:24 'fun resolveService(p0: NsdServiceInfo!, p1: NsdManager.ResolveListener!): Unit' is deprecated. Deprecated in Java.
+w: file:///home/runner/work/eTV/eTV/airplay/src/main/kotlin/com/flymop/airplaytv/audio/DacpController.kt:70:31 'var host: InetAddress!' is deprecated. Deprecated in Java.
+
+> Task :airplay:compileDebugJavaWithJavac NO-SOURCE
+> Task :airplay:bundleLibCompileToJarDebug
+> Task :airplay:bundleLibRuntimeToJarDebug
+> Task :cast:compileDebugKotlin
+> Task :airplay:processDebugJavaRes
+> Task :airplay:compileDebugUnitTestKotlin NO-SOURCE
+> Task :airplay:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :airplay:processDebugUnitTestJavaRes NO-SOURCE
+> Task :airplay:testDebugUnitTest NO-SOURCE
+> Task :cast:compileDebugJavaWithJavac NO-SOURCE
+> Task :cast:bundleLibCompileToJarDebug
+> Task :cast:bundleLibRuntimeToJarDebug
+> Task :cast:processDebugJavaRes
+> Task :cast:compileDebugUnitTestKotlin
+> Task :cast:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :cast:processDebugUnitTestJavaRes
+> Task :cast:testDebugUnitTest
+
+> Task :app:compileDebugKotlin
+w: file:///home/runner/work/eTV/eTV/app/src/main/java/app/etv/launcher/PrayerStrip.kt:152:61 'field scaledDensity: Float' is deprecated. Deprecated in Java.
+
+> Task :app:compileDebugJavaWithJavac NO-SOURCE
+> Task :app:processDebugJavaRes
+> Task :app:bundleDebugClassesToCompileJar
+> Task :app:bundleDebugClassesToRuntimeJar
+> Task :app:compileDebugUnitTestKotlin
+> Task :app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :app:processDebugUnitTestJavaRes
+> Task :app:testDebugUnitTest
+gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/__run_4-1796866479193.json
+
+BUILD SUCCESSFUL in 1m 15s
+65 actionable tasks: 65 executed
