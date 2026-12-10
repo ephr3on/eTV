@@ -58,6 +58,9 @@ class AirPlayVideoPlayer(private val context: Context) {
     var onVideoSize: ((width: Int, height: Int, aspect: Float) -> Unit)? = null
     var onTitle: ((String?) -> Unit)? = null
     var onEnded: (() -> Unit)? = null
+    /** Why the last video ended, if it failed (null: it played to the end, or was stopped). */
+    @Volatile var endError: String? = null
+        private set
 
     private val _reportTick = object : Runnable {
         override fun run() {
@@ -84,10 +87,14 @@ class AirPlayVideoPlayer(private val context: Context) {
                 }, RETRY_DELAY_MS * retries)
                 return
             }
+            endError = "AirPlay couldn't play this link: it gets the link without the website's headers. Try the eTV way."
             onEnded?.invoke()
         }
         override fun onPlaybackStateChanged(state: Int) {
-            if (state == Player.STATE_ENDED) onEnded?.invoke()
+            if (state == Player.STATE_ENDED) {
+                endError = null
+                onEnded?.invoke()
+            }
             _reportPlaybackInfo()
         }
         override fun onIsPlayingChanged(isPlaying: Boolean) {

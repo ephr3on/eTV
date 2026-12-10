@@ -38,8 +38,8 @@ class CastQueueTest {
         q.playNow(film("a"))
         val (b, _) = q.add(film("b"))
         b.state = QueueItem.State.FAILED
-        val (again, known) = q.add(film("b", "https://cdn.example/b-fresh.m3u8"))
-        assertTrue(known)
+        val (again, how) = q.add(film("b", "https://cdn.example/b-fresh.m3u8"))
+        assertEquals(Added.RENEWED, how)
         assertEquals(b.id, again.id)
         assertEquals("https://cdn.example/b-fresh.m3u8", again.request.url)
         assertEquals(QueueItem.State.WAITING, again.state)
@@ -97,5 +97,45 @@ class CastQueueTest {
         q.playNow(film("c"))
         q.playNow(film("d"))
         assertEquals(listOf("b", "c", "d"), q.titles())
+    }
+
+    @Test
+    fun neverTwiceInTheQueue() {
+        val q = CastQueue()
+        val a = q.playNow(film("a"))
+        // The one playing, sent again: nothing added.
+        assertEquals(Added.PLAYING, q.add(film("a")).second)
+        // The same stream from another page (a new token): the same film.
+        q.add(film("b"))
+        val (b2, how) = q.add(CastRequest("https://cdn.example/b.m3u8?token=2", null, "b", "https://other.example/x", emptyMap(), null, emptyList(), null, null))
+        assertEquals(Added.RENEWED, how)
+        assertEquals(listOf("a", "b"), q.titles())
+        // The same name on the same site (another link): the same film.
+        val named = { url: String -> CastRequest(url, null, "Breaking Bad S01E02", "https://site.example/" + url.takeLast(8), emptyMap(), null, emptyList(), null, null) }
+        q.add(named("https://cdn.example/x1.m3u8"))
+        assertEquals(Added.RENEWED, q.add(named("https://cdn.example/x2.m3u8")).second)
+        assertEquals(3, q.items.size)
+        // "Play now" of the one playing: still one copy.
+        q.playNow(film("a"))
+        assertEquals(3, q.items.size)
+        assertEquals(a.id, q.currentId)
+        // One that played, added again: it moves to the end (one copy).
+        q.start(b2)
+        assertEquals(Added.AGAIN, q.add(film("a")).second)
+        assertEquals(listOf("b", "Breaking Bad S01E02", "a"), q.titles())
+    }
+
+    @Test
+    fun privateFilmsLeaveWithTheSession() {
+        val q = CastQueue()
+        q.playNow(film("a"))
+        val p = CastRequest("https://cdn.example/p.m3u8", null, "p", "https://site.example/p", emptyMap(), null, emptyList(), null, null, incognito = true)
+        q.add(p)
+        q.add(film("b"))
+        assertTrue(q.hasPrivate)
+        q.start(q.find(2L)!!)
+        assertTrue(q.endPrivate())
+        assertEquals(listOf("a", "b"), q.titles())
+        assertEquals("b", q.next()?.request?.title)
     }
 }

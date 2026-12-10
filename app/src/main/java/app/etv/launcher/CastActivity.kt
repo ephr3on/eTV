@@ -17,10 +17,12 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import app.etv.cast.CastPlayer
 import app.etv.cast.CastService
+import app.etv.cast.OnlineSub
 import app.etv.cast.QueueItem
 import app.etv.cast.SubtitleSearch
 import java.text.DateFormat
@@ -81,6 +83,8 @@ class CastActivity : Activity() {
     private lateinit var chrome: FrameLayout
     private lateinit var backBtn: RoundIcon
     private lateinit var titleView: TextView
+    private lateinit var privateMark: ImageView
+    private var prefsSeq = -1L
     private lateinit var subView: TextView
     private lateinit var queuePill: PillButton
     private lateinit var prevBtn: RoundIcon
@@ -323,6 +327,14 @@ class CastActivity : Activity() {
         }
         backBtn = RoundIcon(this, R.drawable.player_back, 10f)
         top.addView(backBtn, LinearLayout.LayoutParams(dpi(44f), dpi(44f)))
+        // Private (sent from a private tab): a quiet mark before the title.
+        privateMark = ImageView(this).apply {
+            setImageResource(R.drawable.player_private)
+            alpha = 0.8f
+            visibility = View.GONE
+            contentDescription = "Private"
+        }
+        top.addView(privateMark, LinearLayout.LayoutParams(dpi(22f), dpi(22f)).apply { marginStart = dpi(14f) })
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleView = tv(20f, 600, true, Color.WHITE).apply {
             maxLines = 1
@@ -557,6 +569,17 @@ class CastActivity : Activity() {
         }
         seenMedia = true
 
+        // Another way plays the film now (the TV's Chromecast, or AirPlay): its own screen shows it.
+        if (svc.other != null) {
+            finish()
+            return
+        }
+        // The subtitles' look changed on a phone: drawn the new way.
+        if (svc.prefsSeq != prefsSeq) {
+            prefsSeq = svc.prefsSeq
+            subtitle.look(Cast.subtitleLook(this))
+        }
+
         // What the phone did (and what was found online), said on the TV.
         if (svc.noticeSeq != noticeSeq) {
             noticeSeq = svc.noticeSeq
@@ -648,6 +671,7 @@ class CastActivity : Activity() {
 
         // The controls: what they say.
         set(titleView, s.title.ifEmpty { s.site.ifEmpty { "eTV Cast" } })
+        privateMark.visibility = if (svc.currentPrivate) View.VISIBLE else View.GONE
         set(subView, listOfNotNull(
             s.site.takeIf { it.isNotEmpty() && s.title.isNotEmpty() },
             when {
@@ -1010,8 +1034,9 @@ class CastActivity : Activity() {
         return when (kind) {
             "subtitles" -> {
                 val o = svc.online?.takeIf { it.itemId == svc.currentItemId }
-                listOf(svc.subtitleChoiceId(), svc.subtitleDelayMs, svc.subtitleOptions().size, svc.onlineSeq, o?.state).joinToString("|")
+                listOf(svc.subtitleChoiceId(), svc.subtitleDelayMs, svc.subtitleOptions().size, svc.onlineSeq, o?.state, svc.prefsSeq).joinToString("|")
             }
+            "languages" -> svc.prefsSeq.toString()
             "queue" -> svc.queueItems().joinToString("|") { "${it.id}:${it.state}" } + "|" + svc.currentItemId
             "sound" -> "${svc.player.snapshot.audio}|${svc.player.snapshot.audioChoices}"
             "quality" -> "${svc.player.snapshot.quality}|${svc.player.snapshot.qualities}"
@@ -1038,6 +1063,12 @@ class CastActivity : Activity() {
         else -> ""
     }
 
+    private fun languageName(code: String) = SubtitleSearch.language(code).second
+
+    /**
+     * Subtitles: Off, the film's own, then what was found online in your languages (the rest under
+     * "Other languages"), and the settings: your languages, showing them by themselves, timing, look.
+     */
     private fun openSubtitles() {
         val svc = service ?: return
         // Not looked for online yet: look now (it's what you'd want, opening this).
@@ -1050,7 +1081,8 @@ class CastActivity : Activity() {
                 refresh()
             }
             for (opt in svc.subtitleOptions()) {
-                item("sub:" + opt.id, opt.label, value = sourceName(opt.source), checked = opt.id == chosen) {
+                val lang = SubtitleSearch.code(opt.language)?.let(::languageName)
+                item("sub:" + opt.id, lang?.takeIf { opt.source == "online" } ?: opt.label, value = sourceName(opt.source), checked = opt.id == chosen) {
                     svc.selectSubtitle(opt.id)
                     refresh()
                 }
@@ -1068,37 +1100,98 @@ class CastActivity : Activity() {
                     refresh()
                 }
             }
-            item("look", "Look", opens = true) { openLook() }
 
-            group("Found online")
             val o = svc.online?.takeIf { it.itemId == svc.currentItemId }
+            val mine = svc.languages()
+            group(o?.match?.let { m -> "Online · " + m.name + (if (m.year.isNotEmpty()) " (${m.year})" else "") } ?: "Online")
             when (o?.state) {
                 null, CastService.IDLE -> item("search", "Look online") { svc.searchOnline() }
-                CastService.SEARCHING -> text(o.message)
+                CastService.SEARCHING -> text("Looking…")
                 CastService.DONE -> {
-                    for (r in o.results) {
-                        val sid = o.used[r.id]
-                        val showing = sid != null && sid == chosen
-                        item(
-                            "r:" + r.id, r.label,
-                            value = when {
-                                o.downloading == r.id -> "…"
-                                o.failed == r.id -> "!"
-                                else -> ""
-                            },
-                            checked = showing,
-                        ) {
-                            if (o.downloading == null) svc.useOnlineLater(r.id) { label, err ->
-                                if (err != null) flashHint(err) else if (label != null) flashHint(label)
-                            }
-                            refresh()
-                        }
-                    }
-                    o.match?.let { m -> text(m.name + (if (m.year.isNotEmpty()) " (${m.year})" else "")) }
+                    val (yours, rest) = o.results.partition { it.language in mine }
+                    for (r in yours.take(8)) onlineRow(svc, o, r, chosen)
+                    if (yours.isEmpty()) text("None in " + mine.joinToString(" or ") { languageName(it) }.ifEmpty { "your languages" })
+                    if (rest.isNotEmpty()) item("more", "Other languages", value = rest.size.toString(), opens = true) { openOtherLanguages() }
                 }
                 else -> {
                     text(o.message)
                     if (o.state == CastService.ERROR) item("again", "Try again") { svc.searchOnline() }
+                }
+            }
+
+            group("Settings")
+            item("langs", "Languages", value = mine.joinToString(", ") { languageName(it) }.ifEmpty { "None" }, opens = true) { openLanguages() }
+            item("auto", "Show by themselves", toggle = svc.autoSubtitles()) {
+                svc.setAutoSubtitles(!svc.autoSubtitles())
+                refresh()
+            }
+            item("look", "Look", opens = true) { openLook() }
+        }
+    }
+
+    private fun Sheet.onlineRow(svc: CastService, o: CastService.Online, r: OnlineSub, chosen: String) {
+        val sid = o.used[r.id]
+        item(
+            "r:" + r.id, r.languageName, detail = r.label.takeIf { it != r.languageName }.orEmpty().take(60),
+            value = when {
+                o.downloading == r.id -> "…"
+                o.failed == r.id -> "!"
+                else -> ""
+            },
+            checked = sid != null && sid == chosen,
+        ) {
+            if (o.downloading == null) svc.useOnlineLater(r.id) { label, err ->
+                if (err != null) flashHint(err) else if (label != null) flashHint(r.languageName)
+            }
+            refresh()
+        }
+    }
+
+    /** What was found online in other languages (opened from Subtitles; Back returns there). */
+    private fun openOtherLanguages() {
+        val svc = service ?: return
+        openSheet("subtitles", "Other languages") {
+            val o = svc.online?.takeIf { it.itemId == svc.currentItemId }
+            val mine = svc.languages()
+            val chosen = svc.subtitleChoiceId()
+            o?.results?.filter { it.language !in mine }?.forEach { onlineRow(svc, o, it, chosen) }
+        }
+        backToSubtitles("more")
+    }
+
+    /** Your subtitle languages: up to three, in order (the first the film has is shown). */
+    private fun openLanguages() {
+        val svc = service ?: return
+        openSheet("languages", "Languages", note = "Up to three, in order: the first the film has is shown.") {
+            val mine = svc.languages()
+            for ((code, name) in SubtitleSearch.choices) {
+                val at = mine.indexOf(code)
+                item("lang:$code", name, value = if (at >= 0) "${at + 1}" else "", checked = at >= 0) {
+                    val now = svc.languages().toMutableList()
+                    if (code in now) now.remove(code) else {
+                        if (now.size >= 3) now.removeAt(now.size - 1)
+                        now.add(code)
+                    }
+                    svc.setLanguages(now)
+                    refresh()
+                }
+            }
+        }
+        backToSubtitles("langs")
+    }
+
+    /** Back from a page opened from Subtitles: to Subtitles, on the line that opened it. */
+    private fun backToSubtitles(key: String) {
+        sheet?.let { s ->
+            s.onClose = {
+                if (sheet === s) {
+                    sheet = null
+                    sheetKind = ""
+                }
+                if (!isFinishing) {
+                    openSubtitles()
+                    sheet?.focusKey = key
+                    sheet?.refresh()
                 }
             }
         }
@@ -1114,10 +1207,12 @@ class CastActivity : Activity() {
                 item(key, label, value = "‹  $value  ›", onStep = { dir ->
                     Cast.stepSubtitleLook(ctx, key, dir)
                     subtitle.look(Cast.subtitleLook(ctx))
+                    service?.lookChanged()
                     refresh()
                 }) {
                     Cast.stepSubtitleLook(ctx, key, 1)
                     subtitle.look(Cast.subtitleLook(ctx))
+                    service?.lookChanged()
                     refresh()
                 }
             }
@@ -1128,6 +1223,7 @@ class CastActivity : Activity() {
             item("reset", "Like Netflix") {
                 p.edit().putInt(Cast.SUBTITLE_COLOR, 0).putInt(Cast.SUBTITLE_BOX, 0).putInt(Cast.SUBTITLE_EDGE, 0).putInt(Cast.SUBTITLE_SIZE, 1).apply()
                 subtitle.look(Cast.subtitleLook(ctx))
+                service?.lookChanged()
                 refresh()
             }
         }
@@ -1444,6 +1540,31 @@ class CastActivity : Activity() {
         playBtn.setIcon(R.drawable.player_pause)
         val dur = 2 * 3600_000L + 41 * 60_000L
         when (kind) {
+            // The Subtitles panel and its Languages, as they look with a film playing.
+            "subs-panel" -> {
+                subtitle.text = "— Where are you going?\n— Home. Wherever that is now."
+                subtitle.visibility = View.VISIBLE
+                openSheet("preview", "Subtitles", hint = "◀ ▶ on Timing  ·  Back closes") {
+                    item("off", "Off", checked = false) {}
+                    item("sub:1", "Arabic", value = "website", checked = true) {}
+                    item("sub:2", "English", value = "website", checked = false) {}
+                    item("timing", "Timing", value = "‹  0 s  ›", onStep = {}) {}
+                    group("Online · The Odyssey (2026)")
+                    item("r:1", "Arabic", detail = "The.Odyssey.2026.1080p.WEB-DL", checked = false) {}
+                    item("r:2", "English", detail = "The.Odyssey.2026.WEBRip.x264", checked = false) {}
+                    item("more", "Other languages", value = "14", opens = true) {}
+                    group("Settings")
+                    item("langs", "Languages", value = "Arabic, English", opens = true) {}
+                    item("auto", "Show by themselves", toggle = true) {}
+                    item("look", "Look", opens = true) {}
+                }
+            }
+            "langs-panel" -> openSheet("preview", "Languages", note = "Up to three, in order: the first the film has is shown.") {
+                for ((code, name) in SubtitleSearch.choices.take(9)) {
+                    val at = listOf("ar", "en").indexOf(code)
+                    item("lang:$code", name, value = if (at >= 0) "${at + 1}" else "", checked = at >= 0) {}
+                }
+            }
             "controls" -> {
                 chrome.visibility = View.VISIBLE
                 chrome.alpha = 1f

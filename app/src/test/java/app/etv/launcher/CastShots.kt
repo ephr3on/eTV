@@ -39,7 +39,7 @@ class CastShots {
     fun player() {
         val ctx = RuntimeEnvironment.getApplication()
         for (theme in listOf(0, 3)) {
-            for (kind in listOf("controls", "controls-up", "pickers", "seek", "skip", "error", "upnext", "loading", "sleep", "film")) {
+            for (kind in listOf("controls", "controls-up", "pickers", "seek", "skip", "error", "upnext", "loading", "sleep", "film", "subs-panel", "langs-panel")) {
                 try {
                     val p = Prefs(ctx)
                     p.theme = theme
@@ -53,7 +53,21 @@ class CastShots {
                     shadowOf(Looper.getMainLooper()).idle()
                     c.get().preview(kind)
                     shadowOf(Looper.getMainLooper()).idle()
-                    save(c.get().window.decorView, "cast-$kind-theme$theme")
+                    if (kind.endsWith("-panel")) {
+                        // The screen with the panel over it, as one picture.
+                        val bmp = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+                        val canvas = Canvas(bmp)
+                        val sheet = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+                        for (v in listOfNotNull(c.get().window.decorView, sheet?.window?.decorView)) {
+                            v.measure(View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY))
+                            v.layout(0, 0, 1920, 1080)
+                            v.draw(canvas)
+                        }
+                        FileOutputStream(File(out, "cast-$kind-theme$theme.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                        sheet?.dismiss()
+                    } else {
+                        save(c.get().window.decorView, "cast-$kind-theme$theme")
+                    }
                     c.stop().destroy()
                 } catch (e: Throwable) {
                     File(out, "error-cast-$kind-$theme.txt").writeText(e.stackTraceToString())

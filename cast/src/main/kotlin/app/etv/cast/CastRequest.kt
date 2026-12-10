@@ -28,7 +28,9 @@ data class CastSubtitle(
  *   "headers": { "Referer": "...", "Origin": "...", "User-Agent": "...", "Cookie": "..." },
  *   "subtitles": [ { "url": "...", "label": "English", "lang": "en", "type": "vtt" | "srt" | "ass" } ],
  *   "start": 0,                                          (seconds; omit to carry on where you were)
- *   "poster": "https://.../poster.jpg"
+ *   "poster": "https://.../poster.jpg",
+ *   "via": "etv" | "chromecast" | "airplay",            (which player on the TV: see [Ways])
+ *   "private": true                                      (sent from a private tab: see [CastService])
  * }
  * ```
  * The headers are the important part for most websites: the video's server only answers requests
@@ -44,6 +46,10 @@ data class CastRequest(
     val subtitles: List<CastSubtitle>,
     val startMs: Long?,
     val poster: String?,
+    /** Which player on the TV plays it ([Ways]). */
+    val via: String = Ways.ETV,
+    /** From a private tab: never saved, gone when the private session ends. */
+    val incognito: Boolean = false,
 ) {
     /** "Carry on where you were" goes by the page the film came from (links change every visit). */
     val resumeKey: String
@@ -76,6 +82,8 @@ data class CastRequest(
             }
         })
         poster?.let { put("poster", it) }
+        put("via", via)
+        if (incognito) put("private", true)
     }
 
     /** Audio only (a radio stream, a song): the TV shows a calm screen instead of black. */
@@ -147,6 +155,8 @@ data class CastRequest(
                 subtitles = subs,
                 startMs = start,
                 poster = o.optString("poster").trim().takeIf { it.startsWith("http") },
+                via = Ways.normalize(o.optString("via")),
+                incognito = o.optBoolean("private", false),
             )
         }
 

@@ -188,10 +188,20 @@ object SubtitleSearch {
         return c to name.ifEmpty { code.uppercase(Locale.ROOT) }
     }
 
+    /** A language as a website or a file names it ("ara", "ar-EG", "Arabic") → "ar"; null if unknown. */
+    fun code(lang: String?): String? {
+        val l = lang?.trim()?.lowercase(Locale.ROOT)?.substringBefore('-')?.substringBefore('_') ?: return null
+        if (l.isEmpty()) return null
+        if (l.length == 2) return l
+        LANGUAGES[l]?.let { return it.first }
+        LANGUAGES.values.firstOrNull { it.second.equals(l, ignoreCase = true) }?.let { return it.first }
+        return Locale.getISOLanguages().firstOrNull { Locale(it).getDisplayLanguage(Locale.ENGLISH).equals(l, ignoreCase = true) }
+    }
+
     /** The languages to offer for the settings: (two letters, name). */
     val choices: List<Pair<String, String>> = listOf(
         "ar", "en", "de", "fr", "es", "tr", "it", "pt", "ru", "nl", "fa", "ur", "hi", "id", "ms", "pl", "ro", "el",
-        "he", "sv", "zh", "ja", "ko",
+        "he", "sv", "zh", "ja", "ko", "da", "fi", "no", "cs", "hu", "bg", "hr", "sr", "uk", "vi", "th", "bn", "ku", "sq",
     ).map { code -> code to language(code).second }
 
     // ---------------- reading the answers ----------------

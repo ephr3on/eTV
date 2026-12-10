@@ -362,7 +362,9 @@ class CastPlayer(private val context: Context) {
             if (g.type != C.TRACK_TYPE_VIDEO) continue
             for (i in 0 until g.length) {
                 val h = g.getTrackFormat(i).height
-                if (g.isTrackSupported(i) && h > 0) heights += h
+                // Every quality the stream offers, also those the TV's decoder says are beyond it
+                // (most play fine: a decoder's stated limits are cautious, which hid 1080p and 4K).
+                if (g.isTrackSupported(i, true) && h > 0) heights += h
             }
         }
         return heights.toList()
@@ -389,7 +391,7 @@ class CastPlayer(private val context: Context) {
             val target = have.firstOrNull { it <= preferredHeight } ?: have.last()
             for (g in p.currentTracks.groups) {
                 if (g.type != C.TRACK_TYPE_VIDEO) continue
-                val idx = (0 until g.length).filter { g.isTrackSupported(it) && g.getTrackFormat(it).height == target }
+                val idx = (0 until g.length).filter { g.isTrackSupported(it, true) && g.getTrackFormat(it).height == target }
                 if (idx.isNotEmpty()) {
                     b.setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, idx))
                     break

@@ -30,10 +30,22 @@ class QueueItem(val id: Long, var request: CastRequest) {
     }
 }
 
+/** What [CastQueue.add] did with a film. */
+enum class Added {
+    /** A new film at the end. */
+    NEW,
+    /** It was already waiting: its link was renewed (how an expired link gets fixed). */
+    RENEWED,
+    /** It's the one playing: nothing added. */
+    PLAYING,
+    /** It had played: it waits again, at the end (one copy, not two). */
+    AGAIN,
+}
+
 /**
  * The films sent to the TV, in order: what's playing, what played before (for ⏮), and what's next.
- * Sending a film that's already waiting (from the same page) updates it rather than adding it twice,
- * which is also how a link that expired while it waited gets fixed: send it again.
+ * A film is never in it twice: sending one that's already there (from the same page, the same
+ * stream, or with the same name on the same site) renews that one instead.
  *
  * Plain logic, kept by [CastService] (which saves it, so it survives the TV being switched off).
  */
@@ -67,14 +79,22 @@ class CastQueue(private val max: Int = 60) {
 
     fun previous(): QueueItem? = if (currentIndex > 0) items[currentIndex - 1] else null
 
-    private fun sameFilm(a: CastRequest, b: CastRequest) = a.resumeKey == b.resumeKey
+    /** The film in the queue that [req] is (or null). */
+    fun findSame(req: CastRequest): QueueItem? = items.firstOrNull { sameFilm(it.request, req) }
 
     /** Play [req] now: it goes in right after what's playing, and the rest still follows. */
     fun playNow(req: CastRequest): QueueItem {
-        val waiting = items.firstOrNull { it.id != currentId && sameFilm(it.request, req) && it.state != QueueItem.State.PLAYING }
-        val item = if (waiting != null) {
-            items.remove(waiting)
-            waiting.also {
+        val known = findSame(req)
+        if (known != null && known.id == currentId) {
+            // Already the one in front: it plays again (with the new link), no second copy.
+            known.request = req
+            known.error = null
+            start(known)
+            return known
+        }
+        val item = if (known != null) {
+            items.remove(known)
+            known.also {
                 it.request = req
                 it.error = null
             }
@@ -92,21 +112,46 @@ class CastQueue(private val max: Int = 60) {
      * Adds [req] at the end. If the same film is already waiting (or failed), its link is updated
      * instead. Returns the item, and whether it was already there.
      */
-    fun add(req: CastRequest): Pair<QueueItem, Boolean> {
-        val known = items.firstOrNull {
-            sameFilm(it.request, req) && (it.state == QueueItem.State.WAITING || it.state == QueueItem.State.FAILED)
-        }
+    fun add(req: CastRequest): Pair<QueueItem, Added> {
+        val known = findSame(req)
         if (known != null) {
             known.request = req
-            if (known.state == QueueItem.State.FAILED && known.id != currentId) known.state = QueueItem.State.WAITING
             known.error = null
-            return known to true
+            return when {
+                known.id == currentId && known.state == QueueItem.State.PLAYING -> known to Added.PLAYING
+                known.state == QueueItem.State.PLAYED -> {
+                    // Watch it again: it moves to the end (rather than a second copy).
+                    items.remove(known)
+                    if (known.id == currentId) currentId = -1L
+                    known.state = QueueItem.State.WAITING
+                    items.add(known)
+                    known to Added.AGAIN
+                }
+                else -> {
+                    if (known.state == QueueItem.State.FAILED && known.id != currentId) known.state = QueueItem.State.WAITING
+                    known to Added.RENEWED
+                }
+            }
         }
         val item = QueueItem(nextId++, req)
         items.add(item)
         trim()
-        return item to false
+        return item to Added.NEW
     }
+
+    /** Ends the private session: its films leave the queue. Returns true if one was playing. */
+    fun endPrivate(): Boolean {
+        val wasCurrent = current?.request?.incognito == true
+        if (wasCurrent) {
+            val i = currentIndex
+            // The film before it (not private) counts as "current" in the order.
+            currentId = items.take(i).lastOrNull { !it.request.incognito }?.id ?: -1L
+        }
+        items.removeAll { it.request.incognito }
+        return wasCurrent
+    }
+
+    val hasPrivate: Boolean get() = items.any { it.request.incognito }
 
     /** [item] is now the one playing. */
     fun start(item: QueueItem) {
@@ -158,6 +203,22 @@ class CastQueue(private val max: Int = 60) {
     /** Empties what's up next (and what played before); what's playing stays. */
     fun clear() {
         items.retainAll { it.id == currentId }
+    }
+
+    companion object {
+        /** Names a site gives every video (not the film's): they don't make two videos the same. */
+        private val GENERIC = Regex("^(video|player|watch|movie|film|stream|play|embed|untitled|home)?$", RegexOption.IGNORE_CASE)
+
+        private fun name(t: String) = t.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+
+        /** The same film: the same page, the same stream (whatever its token), or the same name on the same site. */
+        fun sameFilm(a: CastRequest, b: CastRequest): Boolean {
+            if (a.resumeKey == b.resumeKey) return true
+            val sa = a.url.substringBefore('#').substringBefore('?')
+            if (sa == b.url.substringBefore('#').substringBefore('?') && sa.length > 12) return true
+            val na = name(a.title)
+            return na.length >= 6 && !GENERIC.matches(na) && na == name(b.title) && a.site == b.site
+        }
     }
 
     private fun trim() {

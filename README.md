@@ -175,9 +175,30 @@ connected. It needs Android 8 or newer (older TVs still run eTV, without AirPlay
 
 ## eTV Cast
 
-A film or video from a website, sent from Safari on your iPhone (with the **Castify** extension), and then
-played by the TV itself. Unlike AirPlay, the phone isn't part of it once the film starts: lock it, close
-Safari, leave the house; the film plays on, and the remote does everything.
+A film or video from a website, sent from the **Castify** app on your iPhone or from Safari (Castify's
+extension), and then played by the TV itself. Unlike AirPlay, the phone isn't part of it once the film
+starts: lock it, close Safari, leave the house; the film plays on, and the remote does everything.
+
+**One TV, three ways, one queue.** The TV is found once, however many ways it answers (eTV, its Chromecast
+built-in, its AirPlay). Each film goes one of three ways, chosen on the phone (with a default you set):
+
+- **eTV**: eTV's own player, with the website's headers. Plays the most sites. The default.
+- **Chromecast**: eTV hands the link to the TV's own Chromecast built-in (Google's player), the way a phone
+  would, and follows it to the end.
+- **AirPlay**: eTV hands the link to its own AirPlay receiver, the way an iPhone would, and hears when it ends.
+
+Whichever way a film goes, it's in the same queue, the remote on the phone works the same, and the next film
+starts by itself, its own way. Chromecast and AirPlay get only the link (no headers), and choose subtitles
+and quality themselves.
+
+**Private.** A film sent from a private tab (Safari's, or Castify's) leaves no trace on the TV: it isn't
+saved in the queue or in where you got to, phones in ordinary tabs see it as "Private video", and it's gone
+when the private session ends (when the last private tab closes, from the phone, or after half an hour with
+nothing private playing). The TV shows a small mark next to its title.
+
+**Always in step.** The TV keeps what plays, the queue and the settings (your subtitle languages, their look,
+the default way) for every phone: the Castify app, Safari's Castify and the TV's own screen always show the
+same, and a change on one shows on the others in a second or two.
 
 The phone sends the video's link together with the headers the website's own player used (Referer, Origin,
 the browser's name, cookies), so the video's server answers the TV like it answers the website. Subtitle
@@ -221,19 +242,24 @@ screen saver may come on.
 - **Carrying on.** A film you stop part-way carries on from there the next time you send it (from the same
   page), a few seconds early so you find your place. **0** starts it from the beginning instead.
 - **The queue.** Films added from the phone play one after the other ("Up next" shows for a few seconds; OK
-  plays it at once). It's kept when the TV is switched off. A film whose link has expired by its turn is
-  skipped, and sending it again from the same page fixes it in place rather than adding it twice. A film's
-  subtitles are kept on the TV as soon as it's queued, so they don't expire.
+  plays it at once). It's kept when the TV is switched off. A film is never in it twice: sending one again
+  (from the same page, the same stream, or with the same name on the same site) renews its link instead, or
+  says it's playing already. A film whose link has expired by its turn is skipped; sending it again fixes it
+  in place. A film's subtitles are kept on the TV as soon as it's queued, so they don't expire.
 - **Quality.** For streams that come in several (most HLS and DASH): automatic, or one chosen with Green or
-  from the phone, which then holds for the next films too (Customise → Cast sets the usual one).
+  from the phone, which then holds for the next films too (Customise → Cast sets the usual one). Every
+  quality the stream has is listed, also 1080p and 4K where the TV's decoder is cautious about them; Castify
+  sends the stream's master playlist (every quality), not the one quality the website's player was on.
 - **Subtitles.** eTV draws them itself: the website's, files sent from the phone, and ones it **finds online
   by itself**. A few seconds after a film starts, the TV looks up its name (from the website's title, or the
-  page's address) and lists the subtitles OpenSubtitles has for it, in your two languages first (Customise →
-  Cast; Arabic and English to start with). No account or key is needed: it goes through Stremio's free
-  OpenSubtitles service. Nothing is put on by itself: Yellow shows what was found, OK downloads one. If the
-  website's title doesn't say which film it is, type its name in Castify on the phone. SubRip, WebVTT and
-  ASS, in any text encoding (old Arabic, Cyrillic and other files read right), and their timing can be moved
-  while the film plays. Subtitles inside the stream work too.
+  page's address) and lists the subtitles OpenSubtitles has for it. No account or key is needed: it goes
+  through Stremio's free OpenSubtitles service. **Your languages** (up to three, in order; Arabic and English
+  to start with) are set on the TV (Yellow → Settings → Languages) or in Castify, and with **Show by
+  themselves** on, the first of them the film has shows by itself: the website's, or the best one found
+  online. The panel lists yours first; the rest are under "Other languages". If the website's title doesn't
+  say which film it is, type its name in Castify on the phone. SubRip, WebVTT and ASS, in any text encoding
+  (old Arabic, Cyrillic and other files read right), and their timing can be moved while the film plays.
+  Subtitles inside the stream work too.
 - **Streams made for one player only.** Some websites add a token to every request their own player makes,
   or put a picture in front of each piece of the film (".jpg" pieces). The TV does the same as their player,
   so these play too.
@@ -267,19 +293,24 @@ curl -X POST http://<TV-IP>:7171/cast -H 'Content-Type: application/json' -d '{
 
 | Request | What it does |
 |---|---|
-| `POST /cast` | Plays a video now (the queue follows): `url` (required), `type` (`hls`, `dash`, `smooth`, `rtsp`, `mp4`, `mkv`, `ts`, `mp3`, ...; guessed otherwise), `title`, `page` (the page it came from, for carrying on), `headers`, `subtitles` (`[{url, label, lang, type}]`), `start` (seconds; leave it out to carry on), `poster` |
-| `POST /queue` | The same, added at the end of the queue (it plays at once if nothing does) |
-| `GET /queue` | The queue: `items` (`id`, `title`, `site`, `state`, `current`) |
+| `POST /cast` | Plays a video now (the queue follows): `url` (required), `type` (`hls`, `dash`, `smooth`, `rtsp`, `mp4`, `mkv`, `ts`, `mp3`, ...; guessed otherwise), `title`, `page` (the page it came from, for carrying on), `headers`, `subtitles` (`[{url, label, lang, type}]`), `start` (seconds; leave it out to carry on), `poster`, `via` (`etv`, `chromecast`, `airplay`), `private` |
+| `POST /queue` | The same, added at the end of the queue (it plays at once if nothing does). `how`: `new`, `renewed` (it was waiting), `playing` (it's the one playing), `again` (it had played: it waits again, at the end) |
+| `GET /queue` | The queue: `items` (`id`, `title`, `site`, `state`, `current`, `via`, `private`), `rev` |
+| `GET /prefs`, `POST /prefs` | The settings phones share: `languages` (up to three), `auto` (show them by themselves), `look` (`size`, `color`, `box`, `edge`), `way` (the default), and the `choices` |
+| `POST /private/end` | Ends the private session: its films leave the queue |
 | `POST /queue/play`, `/queue/remove`, `/queue/move`, `/queue/clear`, `/queue/next`, `/queue/previous` | `{"id": ...}` (and `"to"` for move: 0 is next) |
 | `POST /subtitles` | Subtitles for what's playing: `url`, `content` (text) or `base64` (the file, up to 8 MB), with `name`, `label`, `lang`, `type` |
 | `GET /subtitles/online` | Subtitles found online for what's playing (it starts looking if it hasn't): `state` (`searching`, `done`, `notfound`, `needname`, `error`), `message`, `query`, `match`, `candidates`, `results` (`id`, `label`, `downloaded`, `showing`) |
 | `POST /subtitles/online/search` | Look again: `name` (and `year`, `season`, `episode`); no name: from the website's title |
 | `POST /subtitles/online/match` | `{"id": "tt..."}`: it's this one of the `candidates` |
 | `POST /subtitles/online/use` | `{"id": ...}`: downloads one of the `results` and shows it |
-| `GET /status` | What's playing: `state`, `title`, `position`, `duration`, `quality`, `qualities`, `subtitles`, `subtitle`, `subtitleDelay`, `queue`, `error`, ... |
+| `GET /status` | What's playing: `state`, `title`, `position`, `duration`, `quality`, `qualities`, `subtitles`, `subtitle`, `subtitleDelay`, `queue`, `error`, `via` (the way it plays), `private`, `privateSession`, `rev` (goes up whenever the queue or the settings change: read them again) |
 | `POST /control` | `{"action": ..., "value": ...}`: `play`, `pause`, `toggle`, `seek` / `seekBy` (seconds), `stop`, `next`, `previous`, `quality` (a height, 0 = automatic), `subtitles` (the next), `subtitle` (with `"id"`; `"off"`), `subtitleDelay` (seconds added; 0 resets), `audio` |
 | `POST /stop` | Ends it (the queue stays) |
-| `GET /` | Who's there: `{"app": "eTV", "name": ..., "api": 1}` |
+| `GET /` | Who's there: `{"app": "eTV", "name": ..., "api": 2, "ip": ..., "ways": {"etv", "chromecast", "airplay"}, "way": ..., "names": {"airplay", "chromecast"}}` |
+
+Add `?private=1` to `/status`, `/queue` and `/control` to see private films by name. The Bonjour record also
+carries the TV's IPv4 address (`ip`), so phones reach it even where the name resolves to IPv6 only.
 
 Like AirPlay without a code, anyone on the home Wi-Fi can send a video to the TV.
 
@@ -435,7 +466,8 @@ cast/                        eTV Cast (Media3): the web API, the player, the med
   CastPlayer.kt              the player: the website's headers on every request, buffering, retries, tracks
   CastServer.kt              a very small web server (no libraries)
   CastRequest.kt             what a phone sends
-  CastQueue.kt               the queue: playing now, up next, a film sent again
+  CastQueue.kt               the queue: playing now, up next, never the same film twice, private films
+  Ways.kt                    the three ways: the TV's Chromecast built-in (Cast V2) and eTV's AirPlay, as players eTV hands films to
   Subtitles.kt               eTV's own subtitles: SRT, VTT, ASS, old text encodings, what shows when
   SubtitleSearch.kt          finding subtitles online without an account (the film's name → IMDb → OpenSubtitles)
   StreamFixes.kt             streams made for one player: tokens on every request, pictures before the video

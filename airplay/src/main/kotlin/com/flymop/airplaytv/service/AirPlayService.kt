@@ -61,6 +61,7 @@ import com.flymop.airplaytv.bridge.NativeBridge
 import com.flymop.airplaytv.bridge.RaopCallbackHandler
 import com.flymop.airplaytv.discovery.NsdServiceManager
 import com.flymop.airplaytv.renderer.AirPlayVideoPlayer
+import com.flymop.airplaytv.renderer.PlaybackSnapshot
 import com.flymop.airplaytv.renderer.AudioRenderer
 import com.flymop.airplaytv.renderer.VideoRenderer
 import com.flymop.airplaytv.viewmodel.DebugInfo
@@ -338,12 +339,16 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
             _videoPlaybackSize.value = width to height
         }
         airPlayVideoPlayer.onTitle = { _videoTitle.value = it ?: "" }
-        airPlayVideoPlayer.onEnded = { _endVideoPlayback("AirPlay Video stopped (player)") }
+        airPlayVideoPlayer.onEnded = {
+            val error = airPlayVideoPlayer.endError
+            _endVideoPlayback("AirPlay Video stopped (player)", finished = error == null, error = error)
+        }
         airPlayVideoPlayer.onPlaybackInfo = { snapshot ->
             if (nativeHandle != 0L) {
                 NativeBridge.nativeUpdatePlaybackInfo(nativeHandle, snapshot.position, snapshot.duration, snapshot.rate, snapshot.ready)
             }
             if (_videoPlaybackActive.value) {
+                linkState(snapshot)
                 _updateVideoPlaybackState(snapshot.position, snapshot.rate)
                 _videoPlaybackInfo.value = VideoPlaybackInfo(
                     positionMs = (snapshot.position * 1000).toLong(),
@@ -365,6 +370,9 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_LINK -> {
+                if (_serverState.value == ServerState.RUNNING) handleLink(intent) else stopSelf(startId)
+            }
             ACTION_START_SERVER -> {
                 promoteToForeground()
                 val name = Prefs.getServerName(prefs)
@@ -666,8 +674,9 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         mediaSession?.isActive = false
     }
 
-    private fun _endVideoPlayback(message: String) {
+    private fun _endVideoPlayback(message: String, finished: Boolean = false, error: String? = null) {
         if (!_videoPlaybackActive.value && _videoLocation.value == null) return
+        linkEnded(finished, error)
         // lingering polls after a stop must not bounce the UI back to a pending session
         _videoPollSuppressed = true
         _videoPlaybackActive.value = false
@@ -707,6 +716,75 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     override fun onVideoPlay(location: String, startPositionSeconds: Float) {
+        // An iPhone takes over from a film eTV Cast handed over: eTV stops following it.
+        _mainHandler.post { linkEnded(false, null) }
+        startVideo(location, startPositionSeconds)
+    }
+
+    // ---------------- eTV Cast's AirPlay way ----------------
+
+    /**
+     * A film eTV Cast handed over (its "AirPlay" way: the link only, as an iPhone sends it). eTV is
+     * told how it plays and when it ends, so its queue carries on. 0: none.
+     */
+    @Volatile private var linkToken = 0L
+    private var linkSentAt = 0L
+
+    private fun handleLink(i: Intent) {
+        val token = i.getLongExtra(LINK_TOKEN, 0L)
+        val op = i.getStringExtra(LINK_OP).orEmpty()
+        if (op == "play") {
+            val location = i.getStringExtra(LINK_LOCATION) ?: return
+            if (_videoPlaybackActive.value) {
+                linkEnded(false, null)
+                _endVideoPlayback("AirPlay Video replaced (eTV Cast)")
+            }
+            linkToken = token
+            startVideo(location, i.getFloatExtra(LINK_START, 0f))
+            _videoTitle.value = i.getStringExtra(LINK_TITLE).orEmpty()
+            return
+        }
+        if (token == 0L || token != linkToken || !_videoPlaybackActive.value) return
+        val v = i.getLongExtra(LINK_VALUE, 0L)
+        when (op) {
+            "resume" -> airPlayVideoPlayer.setPlaying(true)
+            "pause" -> airPlayVideoPlayer.setPlaying(false)
+            "toggle" -> airPlayVideoPlayer.togglePlayPause()
+            "seek" -> airPlayVideoPlayer.scrub(v / 1000f)
+            "seekBy" -> airPlayVideoPlayer.seekBy(v)
+            "stop" -> {
+                linkToken = 0L
+                _endVideoPlayback("AirPlay Video stopped (eTV Cast)")
+            }
+        }
+    }
+
+    private fun linkState(snapshot: PlaybackSnapshot) {
+        val t = linkToken
+        if (t == 0L) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - linkSentAt < 500L) return
+        linkSentAt = now
+        sendBroadcast(Intent(LINK_STATE).setPackage(packageName)
+            .putExtra(LINK_TOKEN, t)
+            .putExtra("playing", snapshot.playWhenReady)
+            .putExtra("buffering", snapshot.buffering || !snapshot.ready)
+            .putExtra("position", (snapshot.position * 1000).toLong())
+            .putExtra("duration", if (snapshot.duration > 0f) (snapshot.duration * 1000).toLong() else 0L))
+    }
+
+    private fun linkEnded(finished: Boolean, error: String?) {
+        val t = linkToken
+        if (t == 0L) return
+        linkToken = 0L
+        sendBroadcast(Intent(LINK_STATE).setPackage(packageName)
+            .putExtra(LINK_TOKEN, t)
+            .putExtra("ended", true)
+            .putExtra("finished", finished)
+            .putExtra("error", error))
+    }
+
+    private fun startVideo(location: String, startPositionSeconds: Float) {
         _videoLocation.value = location
         _videoPlaySeq.value++
         _videoPollSuppressed = false
@@ -1429,6 +1507,15 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         const val ACTION_NEXT = "com.flymop.airplaytv.NEXT"
         const val ACTION_PREV = "com.flymop.airplaytv.PREV"
         const val ACTION_START_SERVER = "com.flymop.airplaytv.START_SERVER"
+        /** eTV Cast hands over a film, or controls it (see eTV's AirPlayLink). */
+        const val ACTION_LINK = "com.flymop.airplaytv.LINK"
+        const val LINK_STATE = "com.flymop.airplaytv.LINK_STATE"
+        const val LINK_OP = "op"
+        const val LINK_TOKEN = "token"
+        const val LINK_LOCATION = "location"
+        const val LINK_START = "start"
+        const val LINK_TITLE = "title"
+        const val LINK_VALUE = "value"
         // shared with dpad/double-tap seeks
         const val VIDEO_SEEK_STEP_MS = 10_000L
         const val VIDEO_POLL_PENDING_TIMEOUT_MS = 3_000L

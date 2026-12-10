@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -107,6 +108,8 @@ class CastService : Service() {
                 }
             })
         }
+        others = mapOf(Ways.CHROMECAST to LocalCast(handler), Ways.AIRPLAY to AirPlayLink(this, handler))
+        others.values.forEach { it.available() }
         player.onChange = ::onPlayerChange
         player.rememberQuality(castPrefs().getInt(KEY_QUALITY, 0))
         readQueue()
@@ -162,6 +165,107 @@ class CastService : Service() {
     // ---------------- playing, and the queue ----------------
 
     private val queue = CastQueue()
+
+    // ---------------- the ways ----------------
+
+    /** The other players on this TV that eTV hands a film to: its Chromecast built-in, its AirPlay. */
+    private var others: Map<String, OtherPlayer> = emptyMap()
+
+    /** The one playing the film in front of the queue, when it isn't eTV's own player. */
+    @Volatile var other: OtherPlayer? = null
+        private set
+
+    /** Goes up whenever the queue, the settings or the private session change: phones then read again. */
+    @Volatile var rev = 0L
+        private set
+
+    /** Goes up when the settings change (the screen applies the subtitles' look again). */
+    @Volatile var prefsSeq = 0L
+        private set
+
+    private fun bump() { rev++ }
+
+    fun waysJson(): JSONObject = JSONObject().put(Ways.ETV, true)
+        .put(Ways.CHROMECAST, others[Ways.CHROMECAST]?.available() == true)
+        .put(Ways.AIRPLAY, others[Ways.AIRPLAY]?.available() == true)
+
+    /** The way a film plays when the phone doesn't say (Castify's default; eTV unless changed). */
+    fun defaultWay(): String = Ways.normalize(castPrefs().getString(KEY_WAY, Ways.ETV))
+
+    /** Something is in front of the queue (eTV's player, or another way's). */
+    private fun playingAnything() = other != null || player.hasMedia
+
+    private fun otherListener(id: Long) = object : OtherPlayer.Listener {
+        override fun changed() {
+            if (queue.currentId == id) updateSession()
+        }
+
+        override fun ended(finished: Boolean, error: String?) {
+            if (queue.currentId != id || other == null) return
+            if (finished) queue.current?.request?.let { resume.clear(it.resumeKey) } else savePosition()
+            other = null
+            when {
+                finished -> {
+                    queue.finished()
+                    val next = queue.nextToPlay()
+                    if (sleep == Sleep.END_OF_FILM) {
+                        sleep = Sleep.OFF
+                    } else if (next != null && autoplay()) {
+                        scheduleAdvance(next, 1_500L, show = true)
+                    }
+                }
+                error != null -> {
+                    queue.failed(error)
+                    notice(error)
+                    val next = queue.nextToPlay()
+                    if (next != null && autoplay()) scheduleAdvance(next, SKIP_FAILED_MS, show = true)
+                }
+                else -> queue.stopped()
+            }
+            if (!player.hasMedia) session?.isActive = false
+            updateSession()
+            updateNotification()
+            saveQueue()
+        }
+    }
+
+    // ---------------- the private session ----------------
+
+    /**
+     * Films sent from a private tab (Safari's, or Castify's) are the private session: never saved
+     * (not the queue, not where you got to), shown by name only to private tabs, and gone when it
+     * ends: when a phone ends it, or after half an hour with nothing private playing.
+     */
+    private val privateTimer = Runnable {
+        if (queue.current?.request?.incognito == true && playingAnything()) touchPrivate() else endPrivate()
+    }
+
+    private fun touchPrivate() {
+        handler.removeCallbacks(privateTimer)
+        handler.postDelayed(privateTimer, PRIVATE_IDLE_MS)
+    }
+
+    /** Ends the private session (main thread). Returns true if there was one. */
+    fun endPrivate(): Boolean {
+        handler.removeCallbacks(privateTimer)
+        if (!queue.hasPrivate) return false
+        val wasPlaying = queue.endPrivate()
+        if (wasPlaying) {
+            cancelAdvance()
+            other?.stop(quietly = false)
+            other = null
+            player.stop()
+            tracks = emptyList()
+            tracksFor = -1L
+            online = null
+            onlineChanged()
+            session?.isActive = false
+            updateSession()
+            updateNotification()
+        }
+        saveQueue()
+        return true
+    }
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "eTV-cast-io").apply { isDaemon = true } }
 
     /** eTV's own subtitles for the film playing (from the page, the phone, found online). */
@@ -177,9 +281,11 @@ class CastService : Service() {
     private var embeddedTriedSeq = -1L
     private var handledErrorSeq = -1L
 
+    private var advanceShow = false
+
     private val advance = Runnable {
         advanceAt = 0L
-        queue.nextToPlay()?.let { playItem(it, show = screenVisible) }
+        queue.nextToPlay()?.let { playItem(it, show = screenVisible || advanceShow) }
     }
 
     private fun cancelAdvance() {
@@ -187,8 +293,9 @@ class CastService : Service() {
         advanceAt = 0L
     }
 
-    private fun scheduleAdvance(next: QueueItem, delayMs: Long) {
+    private fun scheduleAdvance(next: QueueItem, delayMs: Long, show: Boolean = false) {
         cancelAdvance()
+        advanceShow = show
         advanceTitle = next.request.title.ifEmpty { next.request.site }
         advanceAt = SystemClock.elapsedRealtime() + delayMs
         handler.postDelayed(advance, delayMs)
@@ -215,24 +322,43 @@ class CastService : Service() {
 
     /** A phone sent something to play now: it goes in right after what's playing (main thread). */
     fun startCast(req: CastRequest) {
+        if (req.incognito) touchPrivate()
+        val same = queue.current?.takeIf {
+            it.state == QueueItem.State.PLAYING && CastQueue.sameFilm(it.request, req) && it.request.via == req.via
+        }
+        if (same != null && playingAnything() && (other != null || player.snapshot.state != CastPlayer.State.ERROR)) {
+            // Already playing, the same way: it carries on (with the fresh link for later), no second
+            // copy; paused, it plays again.
+            same.request = req
+            val o = other
+            if (o != null) {
+                o.resume()
+            } else {
+                player.play()
+                launchScreen()
+            }
+            saveQueue()
+            return
+        }
         val item = queue.playNow(req)
         fetchPageSubtitles(item)
         playItem(item, show = true, startMs = req.startMs)
     }
 
     /** A phone added something to the queue (main thread). */
-    fun enqueue(req: CastRequest): Pair<QueueItem, Boolean> {
-        val (item, known) = queue.add(req)
-        if (!known) fetchPageSubtitles(item)
+    fun enqueue(req: CastRequest): Pair<QueueItem, Added> {
+        if (req.incognito) touchPrivate()
+        val (item, how) = queue.add(req)
+        if (how == Added.NEW) fetchPageSubtitles(item)
         when {
             // Nothing playing: the queue starts again, in its order (this film if it's the only one).
-            !player.hasMedia -> playItem(queue.nextToPlay() ?: item, show = true)
+            !playingAnything() -> playItem(queue.nextToPlay() ?: item, show = true)
             // The film playing had failed (its link expired): the new link plays now.
-            known && item.id == queue.currentId && player.snapshot.state == CastPlayer.State.ERROR ->
-                playItem(item, show = true)
+            how == Added.RENEWED && item.id == queue.currentId && other == null &&
+                player.snapshot.state == CastPlayer.State.ERROR -> playItem(item, show = true)
         }
         saveQueue()
-        return item to known
+        return item to how
     }
 
     /** Plays [item] from the queue: from where it got to before, with its subtitles. */
@@ -244,6 +370,29 @@ class CastService : Service() {
         val saved = if (startMs == null) resume.get(req.resumeKey) else null
         // Carrying on: a few seconds early, to find your place again.
         val start = startMs ?: saved?.let { (it - 3_000L).coerceAtLeast(0) } ?: 0L
+        val way = others[req.via]?.takeIf { it.available() }
+        if (req.via != Ways.ETV && way == null) notice("${Ways.label(req.via)} isn't on for this TV: playing with eTV")
+        if (way != null) {
+            // Another player on the TV plays it: eTV's own stops, and follows that one instead.
+            other?.takeIf { it !== way }?.stop(quietly = true)
+            player.stop()
+            tracks = emptyList()
+            tracksFor = -1L
+            other = way
+            way.play(req, start, otherListener(item.id))
+            if (online?.itemId != item.id) {
+                online = null
+                searchToken++
+                onlineChanged()
+            }
+            // That player has its own Now playing and remote: eTV's session steps back.
+            session?.isActive = false
+            updateNotification()
+            saveQueue()
+            return
+        }
+        other?.stop(quietly = true)
+        other = null
         player.rememberQuality(castPrefs().getInt(KEY_QUALITY, 0))
         player.load(req, start, resumedFrom = if (saved != null) start else 0L, playWhenReady = !held)
         if (held) heldPlaying = true
@@ -296,6 +445,8 @@ class CastService : Service() {
     fun stopCast() {
         cancelAdvance()
         savePosition()
+        other?.stop(quietly = false)
+        other = null
         queue.stopped()
         player.stop()
         tracks = emptyList()
@@ -307,7 +458,15 @@ class CastService : Service() {
     }
 
     private fun savePosition() {
+        other?.let { o ->
+            val r = queue.current?.request ?: return
+            val st = o.state
+            if (!r.incognito && st.positionMs > 0 && !st.loading) resume.put(r.resumeKey, st.positionMs, st.durationMs)
+            return
+        }
         val req = player.request ?: return
+        // A private film leaves no trace (not even where you got to).
+        if (req.incognito) return
         val s = player.snapshot
         if (s.live) return
         if (s.state == CastPlayer.State.ENDED) {
@@ -488,9 +647,19 @@ class CastService : Service() {
         val item = queue.current ?: return QueueItem.OFF
         val c = item.subtitleChoice
         return when {
-            c == null -> if (tracksFor == item.id) tracks.firstOrNull()?.id ?: QueueItem.OFF else QueueItem.OFF
+            c == null -> if (tracksFor == item.id) autoTrack()?.id ?: QueueItem.OFF else QueueItem.OFF
             else -> c
         }
+    }
+
+    /**
+     * The subtitles shown by themselves (nothing chosen yet): the first of your languages the film
+     * has; a file the website gave without saying its language, if it gave only those; or none.
+     */
+    private fun autoTrack(): SubtitleTrack? {
+        if (!autoSubtitles() || tracks.isEmpty()) return null
+        for (l in chosenLanguages()) tracks.firstOrNull { SubtitleSearch.code(it.language) == l }?.let { return it }
+        return tracks.takeIf { all -> all.all { it.language.isNullOrBlank() } }?.firstOrNull()
     }
 
     private fun currentTrack(): SubtitleTrack? {
@@ -671,15 +840,13 @@ class CastService : Service() {
     private var searchToken = 0L
     private var autoSearchFor = -1L
 
-    private fun onlineChanged() { onlineSeq++ }
+    private fun onlineChanged() {
+        onlineSeq++
+        bump()
+    }
 
     /** The languages to look for, in order (Customise → Cast). */
-    fun subtitleLanguages(): List<String> {
-        val p = castPrefs()
-        return listOf(p.getString(KEY_SUB_LANG_1, "ar"), p.getString(KEY_SUB_LANG_2, "en"))
-            .mapNotNull { it?.trim()?.lowercase(Locale.ROOT)?.takeIf { l -> l.isNotEmpty() && l != "none" } }
-            .distinct().ifEmpty { listOf("en") }
-    }
+    fun subtitleLanguages(): List<String> = chosenLanguages().ifEmpty { listOf("en") }
 
     private fun languageNames(langs: List<String>) = langs.joinToString(" or ") { SubtitleSearch.language(it).second }
 
@@ -771,12 +938,18 @@ class CastService : Service() {
                 o.message = "${r.subtitles.size} found"
             }
         }
-        // Found by itself, for a film with nothing to show: say so once (it's never put on unasked).
-        if (o.state == DONE && o.sure && !o.typed && chosen == null && queue.currentId == o.itemId &&
-            subtitleChoiceId() == QueueItem.OFF && r.subtitles.any { it.language in langs }
+        // Found by itself, for a film with nothing showing: in your language, it shows by itself
+        // ("Show by themselves" in the subtitle settings); otherwise the TV says so once.
+        val item = queue.current
+        if (o.state == DONE && o.sure && !o.typed && chosen == null && item != null && item.id == o.itemId &&
+            subtitleChoiceId() == QueueItem.OFF
         ) {
-            val lang = r.subtitles.first().languageName
-            notice("$lang subtitles found · Yellow")
+            val best = chosenLanguages().firstNotNullOfOrNull { l -> r.subtitles.firstOrNull { it.language == l } }
+            if (best != null && autoSubtitles() && item.subtitleChoice == null) {
+                useOnlineLater(best.id) { label, _ -> if (label != null) notice("${best.languageName} subtitles · Yellow to change") }
+            } else if (best != null) {
+                notice("${best.languageName} subtitles found · Yellow")
+            }
         }
     }
 
@@ -917,6 +1090,7 @@ class CastService : Service() {
     private val queueSaver = Runnable { writeQueue() }
 
     private fun saveQueue() {
+        bump()
         handler.removeCallbacks(queueSaver)
         handler.postDelayed(queueSaver, 400L)
     }
@@ -928,6 +1102,8 @@ class CastService : Service() {
     private fun writeQueue() {
         val arr = JSONArray()
         for (it in queue.items) {
+            // Private films are never written down.
+            if (it.request.incognito) continue
             arr.put(JSONObject()
                 .put("id", it.id)
                 .put("request", it.request.toJson())
@@ -982,19 +1158,112 @@ class CastService : Service() {
     }
 
     /** The queue, for the phone. */
-    private fun queueJson(): JSONObject {
+    private fun queueJson(full: Boolean = true): JSONObject {
         val arr = JSONArray()
         for (it in queue.items) {
+            val hide = it.request.incognito && !full
             arr.put(JSONObject()
                 .put("id", it.id)
-                .put("title", it.request.title.ifEmpty { it.request.site })
-                .put("site", it.request.site)
-                .put("page", it.request.page ?: "")
+                .put("title", if (hide) PRIVATE_TITLE else it.request.title.ifEmpty { it.request.site })
+                .put("site", if (hide) "" else it.request.site)
+                .put("page", if (hide) "" else it.request.page ?: "")
                 .put("state", it.state.name.lowercase(Locale.ROOT))
                 .put("current", it.id == queue.currentId)
+                .put("via", it.request.via)
+                .put("private", it.request.incognito)
                 .apply { it.error?.let { e -> put("error", e) } })
         }
-        return JSONObject().put("ok", true).put("current", queue.currentId).put("items", arr)
+        return JSONObject().put("ok", true).put("current", queue.currentId).put("rev", rev).put("items", arr)
+    }
+
+    // ---------------- settings (the phones and the TV share them) ----------------
+
+    fun autoSubtitles(): Boolean = castPrefs().getBoolean(KEY_SUB_AUTO, true)
+
+    /** The languages chosen, in order (may be none). */
+    private fun chosenLanguages(): List<String> {
+        val p = castPrefs()
+        return listOf(p.getString(KEY_SUB_LANG_1, "ar"), p.getString(KEY_SUB_LANG_2, "en"), p.getString(KEY_SUB_LANG_3, "none"))
+            .mapNotNull { it?.trim()?.lowercase(Locale.ROOT)?.takeIf { l -> l.isNotEmpty() && l != "none" } }
+            .distinct()
+    }
+
+    fun prefsJson(): JSONObject {
+        val p = castPrefs()
+        return JSONObject().put("ok", true).put("rev", rev)
+            .put("languages", JSONArray(chosenLanguages()))
+            .put("auto", autoSubtitles())
+            .put("look", JSONObject()
+                .put("size", p.getInt(KEY_SUB_SIZE, 1)).put("color", p.getInt(KEY_SUB_COLOR, 0))
+                .put("box", p.getInt(KEY_SUB_BOX, 0)).put("edge", p.getInt(KEY_SUB_EDGE, 0)))
+            .put("way", defaultWay())
+            .put("ways", waysJson())
+            .put("choices", JSONObject()
+                .put("languages", JSONArray().apply { SubtitleSearch.choices.forEach { (c, n) -> put(JSONArray().put(c).put(n)) } })
+                .put("sizes", JSONArray(SUB_SIZES)).put("colors", JSONArray(SUB_COLORS))
+                .put("boxes", JSONArray(SUB_BOXES)).put("edges", JSONArray(SUB_EDGES)))
+    }
+
+    /** Your subtitle languages, in order (for the TV's own settings). */
+    fun languages(): List<String> = chosenLanguages()
+
+    fun setLanguages(list: List<String>) = setPrefs(JSONObject().put("languages", JSONArray(list)))
+
+    fun setAutoSubtitles(on: Boolean) = setPrefs(JSONObject().put("auto", on))
+
+    /** The film in front of the queue came from a private tab. */
+    val currentPrivate: Boolean get() = queue.current?.request?.incognito == true
+
+    /** The TV's screen changed the subtitles' look: phones read it again. */
+    fun lookChanged() {
+        prefsSeq++
+        bump()
+    }
+
+    /** {"languages": ["ar","en"], "auto": true, "look": {"size": 2}, "way": "etv"}: any of them. */
+    fun setPrefs(o: JSONObject) {
+        val e = castPrefs().edit()
+        o.optJSONArray("languages")?.let { arr ->
+            val list = (0 until arr.length()).map { arr.optString(it).trim().lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() && it != "none" }.distinct().take(3)
+            listOf(KEY_SUB_LANG_1, KEY_SUB_LANG_2, KEY_SUB_LANG_3).forEachIndexed { i, k -> e.putString(k, list.getOrNull(i) ?: "none") }
+        }
+        if (o.has("auto")) e.putBoolean(KEY_SUB_AUTO, o.optBoolean("auto", true))
+        o.optJSONObject("look")?.let { l ->
+            listOf(Triple("size", KEY_SUB_SIZE, SUB_SIZES.size), Triple("color", KEY_SUB_COLOR, SUB_COLORS.size),
+                Triple("box", KEY_SUB_BOX, SUB_BOXES.size), Triple("edge", KEY_SUB_EDGE, SUB_EDGES.size)).forEach { (k, key, n) ->
+                if (l.has(k)) e.putInt(key, l.optInt(k).coerceIn(0, n - 1))
+            }
+        }
+        if (o.has("way")) e.putString(KEY_WAY, Ways.normalize(o.optString("way")))
+        e.commit()
+        prefsSeq++
+        bump()
+        // A new first language: the subtitles shown by themselves follow it.
+        if (o.has("languages") || o.has("auto")) queue.current?.let { if (it.subtitleChoice == null) player.refresh() }
+    }
+
+    /** The TV, as Castify finds it: its address, and the ways it plays. */
+    private fun helloJson(): JSONObject = JSONObject().put("ok", true).put("app", "eTV").put("name", name).put("api", 2)
+        .put("version", versionName())
+        .put("id", deviceId())
+        .put("ip", Ways.ownAddress() ?: "")
+        .put("port", server.port)
+        .put("ways", waysJson())
+        .put("way", defaultWay())
+        .put("names", JSONObject().put("airplay", name).put("chromecast", chromecastName()))
+
+    private fun deviceId(): String = try {
+        Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+    } catch (_: Exception) {
+        ""
+    }
+
+    /** The name the TV's Chromecast built-in goes by (the TV's own name). */
+    private fun chromecastName(): String = try {
+        Settings.Global.getString(contentResolver, "device_name")?.takeIf { it.isNotBlank() } ?: Build.MODEL
+    } catch (_: Exception) {
+        Build.MODEL
     }
 
     // ---------------- the athan ----------------
@@ -1129,23 +1398,31 @@ class CastService : Service() {
     // ---------------- the web API ----------------
 
     private fun handle(r: CastServer.Request): CastServer.Response {
+        // A private tab asks with ?private=1: it sees its films' names; everyone else, "Private video".
+        val full = r.query.split('&').any { it == "private=1" }
         return when (r.path) {
-            "/", "/info" -> ok(
-                JSONObject().put("ok", true).put("app", "eTV").put("name", name).put("api", 1)
-                    .put("version", versionName()),
-            )
+            "/", "/info" -> ok(helloJson())
             "/cast" -> {
                 if (r.method != "POST") return CastServer.Response(405, CastServer.error("POST a JSON body to /cast"))
                 val req = sniff(CastRequest.parse(r.body))
                 onMain { startCast(req) }
-                ok(status())
+                ok(status(full || req.incognito))
             }
-            "/status" -> ok(status())
+            "/status" -> ok(status(full))
+            "/prefs" -> {
+                if (r.method == "POST") onMain { setPrefs(JSONObject(r.body.ifBlank { "{}" })) }
+                ok(onMain { prefsJson() }!!)
+            }
+            // The private session ends (a phone closed its last private tab, or ended it).
+            "/private/end" -> {
+                val had = onMain { endPrivate() } == true
+                ok(status(false).put("ended", had))
+            }
             "/control" -> {
                 if (r.method != "POST") return CastServer.Response(405, CastServer.error("POST {\"action\": ...}"))
                 val o = JSONObject(r.body.ifBlank { "{}" })
                 val said = onMain { control(o) }
-                ok(status().apply { if (!said.isNullOrEmpty()) put("message", said) })
+                ok(status(full).apply { if (!said.isNullOrEmpty()) put("message", said) })
             }
             "/stop" -> {
                 onMain { stopCast() }
@@ -1156,9 +1433,11 @@ class CastService : Service() {
                 if (r.method == "POST") {
                     val req = sniff(CastRequest.parse(r.body))
                     val added = onMain { enqueue(req) }
-                    ok(onMain { queueJson() }!!.put("added", added?.first?.id ?: -1).put("known", added?.second == true))
+                    ok(onMain { queueJson(full || req.incognito) }!!.put("added", added?.first?.id ?: -1)
+                        .put("known", added?.second != Added.NEW)
+                        .put("how", (added?.second ?: Added.NEW).name.lowercase(Locale.ROOT)))
                 } else {
-                    ok(onMain { queueJson() }!!)
+                    ok(onMain { queueJson(full) }!!)
                 }
             }
             "/queue/play", "/queue/remove", "/queue/move", "/queue/clear", "/queue/next", "/queue/previous" -> {
@@ -1187,7 +1466,7 @@ class CastService : Service() {
                         "/queue/previous" -> playPrevious(show = true)
                     }
                 }
-                ok(onMain { queueJson() }!!)
+                ok(onMain { queueJson(full) }!!)
             }
             // Subtitles for the film playing: a file from the phone, or a link.
             "/subtitles" -> {
@@ -1243,7 +1522,21 @@ class CastService : Service() {
     /** One control from the phone (main thread). Returns what to tell it, if anything. */
     private fun control(o: JSONObject): String? {
         val value = o.optDouble("value", 0.0)
-        return when (o.optString("action").lowercase(Locale.ROOT)) {
+        val action = o.optString("action").lowercase(Locale.ROOT)
+        // Another way plays it: the remote's buttons go to that player.
+        other?.let { w ->
+            when (action) {
+                "play" -> { w.resume(); return null }
+                "pause" -> { w.pause(); return null }
+                "toggle", "playpause" -> { w.toggle(); return null }
+                "seek" -> { w.seekTo((value * 1000).toLong()); return null }
+                "seekby", "skip" -> { w.seekBy((value * 1000).toLong()); return null }
+                "show" -> return null
+                "quality", "subtitles", "subtitle", "subtitledelay", "audio" ->
+                    return "${Ways.label(w.way)} chooses that itself: play it the eTV way to choose."
+            }
+        }
+        return when (action) {
             "play" -> { player.play(); null }
             "pause" -> { player.pause(); null }
             "toggle", "playpause" -> { player.toggle(); null }
@@ -1277,15 +1570,60 @@ class CastService : Service() {
     }
 
     /** What's playing, for the phone (any thread: reads the main thread's state, like the screen). */
-    private fun status(): JSONObject = onMain { statusNow() }!!
+    private fun status(full: Boolean = true): JSONObject = onMain { statusNow(full) }!!
 
-    private fun statusNow(): JSONObject {
+    /** What another way's player is doing, as the phone sees eTV's own. */
+    private fun otherStatus(w: OtherPlayer, item: QueueItem?, hide: Boolean): JSONObject {
+        val st = w.state
+        val req = item?.request
+        return JSONObject()
+            .put("ok", true)
+            .put("state", when {
+                st.loading -> "loading"
+                st.playing -> "playing"
+                else -> "paused"
+            })
+            .put("title", if (hide) PRIVATE_TITLE else req?.let { it.title.ifEmpty { it.site } } ?: "")
+            .put("site", if (hide) "" else req?.site ?: "")
+            .put("position", st.positionMs / 1000.0)
+            .put("duration", st.durationMs / 1000.0)
+            .put("live", false)
+            .put("quality", 0)
+            .put("qualities", JSONArray())
+            .put("height", 0)
+            .put("audioOnly", false)
+            .put("subtitle", QueueItem.OFF)
+            .put("subtitleLabel", "")
+            .put("subtitleDelay", 0.0)
+            .put("subtitles", JSONArray())
+            .put("online", JSONObject().put("state", IDLE).put("count", 0))
+    }
+
+    private fun statusNow(full: Boolean = true): JSONObject {
+        val item = queue.current
+        val hide = item?.request?.incognito == true && !full
+        val j = other?.let { otherStatus(it, item, hide) } ?: etvStatus(hide)
+        return j.put("via", if (other != null) other!!.way else Ways.ETV)
+            .put("rev", rev)
+            .put("item", if (playingAnything()) queue.currentId else -1L)
+            .put("private", item?.request?.incognito == true && playingAnything())
+            .put("privateSession", queue.hasPrivate)
+            .put("queue", JSONObject()
+                .put("count", queue.items.size)
+                .put("upNext", queue.upNext.size)
+                .put("next", queue.next()?.let { n -> if (n.request.incognito && !full) PRIVATE_TITLE else n.request.title } ?: ""))
+            .apply {
+                if (advanceAt > 0L) put("advance", JSONObject().put("title", advanceTitle).put("in", ((advanceAt - SystemClock.elapsedRealtime()) / 1000.0).coerceAtLeast(0.0)))
+            }
+    }
+
+    private fun etvStatus(hide: Boolean): JSONObject {
         val s = player.snapshot
         return JSONObject()
             .put("ok", true)
             .put("state", s.state.name.lowercase(Locale.ROOT))
-            .put("title", s.title)
-            .put("site", s.site)
+            .put("title", if (hide) PRIVATE_TITLE else s.title)
+            .put("site", if (hide) "" else s.site)
             .put("position", s.positionMs / 1000.0)
             .put("duration", s.durationMs / 1000.0)
             .put("live", s.live)
@@ -1297,7 +1635,7 @@ class CastService : Service() {
             .put("subtitleLabel", subtitleLabel())
             .put("subtitleDelay", subtitleDelayMs / 1000.0)
             .put("subtitles", JSONArray().apply {
-                subtitleOptions().forEach { put(JSONObject().put("id", it.id).put("label", it.label).put("lang", it.language ?: "").put("source", it.source)) }
+                if (!hide) subtitleOptions().forEach { put(JSONObject().put("id", it.id).put("label", it.label).put("lang", it.language ?: "").put("source", it.source)) }
             })
             .put("online", JSONObject().apply {
                 val o = online?.takeIf { it.itemId == queue.currentId && player.hasMedia }
@@ -1305,14 +1643,9 @@ class CastService : Service() {
                 put("count", o?.results?.size ?: 0)
                 o?.match?.let { put("match", it.name) }
             })
-            .put("queue", JSONObject()
-                .put("count", queue.items.size)
-                .put("upNext", queue.upNext.size)
-                .put("next", queue.next()?.request?.title ?: ""))
             .apply {
                 if (s.error != null) put("error", s.error)
                 if (s.expired) put("expired", true)
-                if (advanceAt > 0L) put("advance", JSONObject().put("title", advanceTitle).put("in", ((advanceAt - SystemClock.elapsedRealtime()) / 1000.0).coerceAtLeast(0.0)))
             }
     }
 
@@ -1403,8 +1736,12 @@ class CastService : Service() {
                 serviceName = name
                 serviceType = SERVICE_TYPE
                 port = listening
-                setAttribute("api", "1")
+                setAttribute("api", "2")
                 setAttribute("path", "/cast")
+                // Castify finds the TV by this (an IPv4 address works everywhere), and knows it's one TV
+                // with its Chromecast built-in and its AirPlay.
+                Ways.ownAddress()?.let { setAttribute("ip", it) }
+                deviceId().takeIf { it.isNotEmpty() }?.let { setAttribute("id", it) }
             }
             val l = object : NsdManager.RegistrationListener {
                 override fun onServiceRegistered(i: NsdServiceInfo) { Log.i(TAG, "announced as ${i.serviceName}") }
@@ -1554,6 +1891,23 @@ class CastService : Service() {
         const val KEY_AUTOPLAY = "autoplay"
         const val KEY_SUB_LANG_1 = "sub_lang_1"
         const val KEY_SUB_LANG_2 = "sub_lang_2"
+        const val KEY_SUB_LANG_3 = "sub_lang_3"
+        /** Subtitles in your languages show by themselves (the page's, or the best found online). */
+        const val KEY_SUB_AUTO = "sub_auto"
+        /** The way a film plays when the phone doesn't say ([Ways]). */
+        const val KEY_WAY = "way"
+        // The subtitles' look (eTV's screen draws them; the same keys as Customise → Cast).
+        const val KEY_SUB_SIZE = "subtitle_size"
+        const val KEY_SUB_COLOR = "subtitle_color"
+        const val KEY_SUB_BOX = "subtitle_box"
+        const val KEY_SUB_EDGE = "subtitle_edge"
+        val SUB_SIZES = listOf("Small", "Normal", "Large", "Very large")
+        val SUB_COLORS = listOf("White", "Yellow", "Sand", "Sky")
+        val SUB_BOXES = listOf("None", "Shaded", "Black")
+        val SUB_EDGES = listOf("Shadow and edge", "Shadow", "Edge", "None")
+        const val PRIVATE_TITLE = "Private video"
+        /** The private session ends after this long with nothing private playing. */
+        const val PRIVATE_IDLE_MS = 30 * 60_000L
 
         // The online search's states.
         const val IDLE = "idle"
